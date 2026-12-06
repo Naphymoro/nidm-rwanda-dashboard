@@ -595,3 +595,17 @@ code,pre,.md code,.ai-body code{font-family:var(--mono)}
 .welcome-mark{width:56px;height:56px;box-shadow:0 6px 20px #1414131f}
 :root[data-theme=dark] .logo,:root[data-theme=dark] .welcome-mark,:root[data-theme=dark] .avatar svg{box-shadow:0 0 0 1px #ffffff26}
 @media(prefers-color-scheme:dark){:root:not([data-theme=light]) .logo,:root:not([data-theme=light]) .welcome-mark,:root:not([data-theme=light]) .avatar svg{box-shadow:0 0 0 1px #ffffff26}}
+
+/* ---------- Cascadia Mono everywhere (user's choice). Monospace runs wide, so sizes step down a little. ---------- */
+:root{--ui:var(--mono)}
+body,button,input,select,textarea,.md,.ai-body>p,.ai-body .prose,.chat-title,.welcome h2,.welcome p,.unlock-card h3{font-family:var(--mono)}
+body{font-size:14px}
+.md,.ai-body>p,.ai-body .prose{font-size:14px;line-height:1.7}
+.welcome h2{font-size:30px;font-weight:600;letter-spacing:-.5px}
+.welcome p{font-size:14px}
+.chat-title{font-size:13.5px;font-weight:600}
+.sb-nav a,.sb-nav button,.sb-item,.thread-item>button:first-child,.me-menu>button,.me-menu>a{font-size:13px}
+.sb-new{font-size:13.5px}
+.me-text b{font-size:13px}.me-text small{font-size:11px}
+.suggestions button,.btn,.chip-btn{font-size:12.5px}
+#prompt{font-size:14px}
