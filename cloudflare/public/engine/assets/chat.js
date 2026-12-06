@@ -28,6 +28,7 @@ const SKILLS = [
   {id:'evidence', name:'Evidence interpretation', desc:'Trust, barriers and narrative risks in the evidence'},
   {id:'scenario', name:'Scenario comparison', desc:'An intervention against a matched baseline'},
   {id:'sensitivity', name:'Sensitivity experiment', desc:'Sweep intervention strength across a grid'},
+  {id:'encoding', name:'Encoding & sentiment', desc:'Per-note trust, barrier, sentiment, misinformation risk and rumour stance, with the words behind each score'},
 ];
 const DEFAULTS = {model:'compartmental', profile:'auto', horizon_days:90, intervention_strength:.3, initial_adoption:.1, narrative_influence:.38, language:'en', expertise:'guided'};
 const state = {workspace:'', threads:[], threadId:null, runs:[], messages:[], local:[], evidence:null, skill:'auto', lesson:null, pending:null,
@@ -220,6 +221,7 @@ function newChat(){
   stopPoll();state.gen++;
   Object.assign(state,{threadId:null,runs:[],messages:[],local:[],evidence:null,lesson:null,pending:null,skill:'auto',streaming:false,busy:false,queuedNotes:[],
     journey:null,journeyProposal:null,recordsProposal:null,journeyError:null,journeyDraft:{}});
+  recReset();
   state.open.clear();state.reviewing.clear();state.panel.runId=null;setStreaming(false);
   render();setURL();closeSidebarOnMobile();$('prompt').focus();
 }
@@ -298,6 +300,7 @@ function aiBlock(parts){
       body.append(toolChip(call.name,result?(result.content.includes('"error"')&&!result.meta?'err':'done'):'done',toolLabel(call)));
       const meta=result?.meta||{};
       if(meta.library)body.append(refs(meta.library));
+      if(meta.encoding)body.append(encodingTable(meta.encoding));
       if(meta.journey&&result.id===state.journeyAnchor)body.append(journeyCard());
       if(meta.run_id&&!meta.reference){const run=state.runs.find(item=>item.run_id===meta.run_id);if(run)body.append(runCard(run));}
     }
@@ -306,7 +309,7 @@ function aiBlock(parts){
   if(last)body.append(feedbackBar(last));
   return el('div',{class:'msg ai'},avatar(),body);
 }
-const TOOL_LABELS={plan_experiment:'Planned an experiment',get_run:'Read experiment results',compare_runs:'Compared experiments',list_runs:'Listed experiments',search_library:'Searched the library',read_library:'Read the library',list_lessons:'Listed guided labs',
+const TOOL_LABELS={plan_experiment:'Planned an experiment',get_run:'Read experiment results',compare_runs:'Compared experiments',list_runs:'Listed experiments',search_library:'Searched the library',read_library:'Read the library',list_lessons:'Listed guided labs',encode_evidence:'Encoded the notes',
   propose_journey:'Proposed a journey',propose_journey_records:'Filled the evidence form',journey_status:'Read the journey',run_journey_stage:'Ran a journey stage'};
 function toolLabel(call){
   const a=call.arguments||{};
@@ -319,6 +322,136 @@ function toolChip(name,status,label){
   return el('div',{class:'tool-chip'+(status==='err'?' err':''),'data-tool':name},mark,el('span',{text:label}));
 }
 function refs(items){return el('div',{class:'refs'},items.map(item=>el('button',{type:'button',class:'ref',title:'Open in the Library',onclick:()=>openSection(item.id)},icon('book'),`${item.source}: ${item.title}`)));}
+
+// ---------- Encoding & sentiment skill (read-only keyword reading of the notes) ----------
+const ENC_LISTS={trust_positive:'trust',trust_negative:'distrust',messenger:'messenger',affordability:'cost',fuel_access:'fuel access',safety:'safety',habit:'habit',
+  health:'health',social:'social',misinformation:'rumour',rumour_rejected:'rumour rejected',rumour_endorsed:'rumour endorsed',positive_stance:'benefit',
+  negative_stance:'refusal',feeling_positive:'good feeling',feeling_negative:'bad feeling',local_grounding:'place',not_counted:'not counted'};
+const encNum=value=>typeof value==='number'&&Number.isFinite(value)?value.toFixed(2):'—';
+function encWords(row){
+  const matched=row.matched||{};
+  return Object.entries(matched).filter(([,words])=>words?.length).map(([name,words])=>`${ENC_LISTS[name]||human(name)}: ${[...new Set(words)].join(', ')}`).join('\n')||'No listed words matched.';
+}
+function encDetail(row){
+  const s=row.sentiment||{}, parts=[];
+  if(row.excerpt)parts.push(el('p',{class:'enc-excerpt',text:'“'+row.excerpt+'”'}));
+  if(row.warning)parts.push(callout('warn','alert',row.warning));
+  const matched=Object.entries(row.matched||{}).filter(([,w])=>w?.length);
+  parts.push(el('div',{class:'enc-words'},matched.length?matched.map(([name,words])=>el('span',{class:'enc-chip'},el('b',{text:(ENC_LISTS[name]||human(name))+': '}),[...new Set(words)].join(', '))):el('span',{class:'muted',text:'No listed words matched: scores stay at their starting values.'})));
+  if(row.negated?.length)parts.push(el('div',{class:'muted',text:'Negated: '+row.negated.join('; ')}));
+  const ev=s.evidence||{};
+  parts.push(el('div',{class:'muted',text:`Sentiment ${s.label||'—'} ${encNum(s.score)} by ${s.method||'—'}`+((ev.positive||[]).length?` · positive words: ${ev.positive.join(', ')}`:'')+((ev.negative||[]).length?` · negative words: ${ev.negative.join(', ')}`:'')}));
+  if(s.agreement)parts.push(el('div',{class:'muted',text:`Methods ${s.agreement.agree?'agree':'disagree'}: `+Object.entries(s.agreement.labels||{}).map(([m,l])=>`${m} ${l}`).join(', ')}));
+  for(const r of row.rumours||[])parts.push(el('div',{class:'muted',text:`Rumour sentence (${r.stance}): “${r.sentence}”`+(r.cues?.length?` · cues: ${r.cues.join(', ')}`:'')}));
+  const c=row.claude;
+  if(c)parts.push(el('div',{class:'enc-claude'},c.sent?`Claude: trust ${encNum(c.trust)}, barrier ${encNum(c.barrier)}, sentiment ${encNum(c.sentiment)}, misinformation risk ${encNum(c.misinformation_risk)}, confidence ${encNum(c.confidence)}`+
+    (c.evidence&&Object.keys(c.evidence).length?' · quotes: '+Object.entries(c.evidence).map(([k,v])=>`${k} “${v}”`).join('; '):''):`Claude: not sent (${c.reason||'not allowed'})`));
+  return parts;
+}
+function encodingTable(enc){
+  const summary=enc?.summary||{}, rows=Array.isArray(enc?.rows)?enc.rows:[];
+  const card=el('div',{class:'run-card enc-card'});
+  card.append(el('div',{class:'skill-line'},el('span',{class:'skill'},icon('spark'),'Encoding & sentiment'),
+    el('span',{text:[`${rows.length} note${rows.length===1?'':'s'}`,summary.source,summary.sentiment_method&&('sentiment: '+summary.sentiment_method)].filter(Boolean).join(' · ')})));
+  const head=el('tr',{},['Note','Trust','Barrier','Sentiment','Misinfo risk','Rumour stance'].map(text=>el('th',{scope:'col',text})));
+  const body=el('tbody');
+  rows.forEach((row,index)=>{
+    const s=row.sentiment||{}, detail=el('tr',{class:'enc-detail',hidden:true},el('td',{colspan:'6'},encDetail(row)));
+    const disagree=s.agreement&&!s.agreement.agree;
+    const main=el('tr',{class:'enc-row',tabindex:'0',title:encWords(row)+'\n(click for details)','aria-expanded':'false'},
+      el('td',{},el('span',{class:'enc-note',text:row.note||`note ${index+1}`}),row.place?el('small',{class:'muted',text:' '+row.place}):null,row.warning?el('span',{class:'enc-warn',title:row.warning,text:' ⚠'}):null),
+      el('td',{text:encNum(row.trust)}),el('td',{text:encNum(row.barrier)}),
+      el('td',{},el('span',{class:'enc-sent '+(s.label||'neutral'),text:`${s.label||'—'} ${encNum(s.score)}`}),disagree?el('span',{class:'enc-warn',title:'Methods disagree: '+Object.entries(s.agreement.labels||{}).map(([m,l])=>`${m} ${l}`).join(', '),text:' ≠'}):null),
+      el('td',{text:encNum(row.misinformation_risk)}),el('td',{text:human(row.rumour_stance||'none')}));
+    const toggle=()=>{detail.hidden=!detail.hidden;main.setAttribute('aria-expanded',String(!detail.hidden));};
+    main.addEventListener('click',toggle);
+    main.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();toggle();}});
+    body.append(main,detail);
+  });
+  card.append(el('div',{class:'enc-scroll'},el('table',{class:'enc-table'},el('thead',{},head),body)));
+  const mean=summary.mean||{}, counts=summary.sentiment_counts||{};
+  if(rows.length>1)card.append(el('div',{class:'muted enc-foot',text:`Mean trust ${encNum(mean.trust)}, barrier ${encNum(mean.barrier)}, misinformation risk ${encNum(mean.misinformation_risk)} · sentiment ${counts.positive??0} positive, ${counts.neutral??0} neutral, ${counts.negative??0} negative`}));
+  if(summary.claude?.requested&&!summary.claude.available)card.append(el('div',{class:'muted enc-foot',text:'Claude was asked for but is not available: '+(summary.claude.reason||'')}));
+  if(summary.truncated)card.append(el('div',{class:'muted enc-foot',text:summary.truncated}));
+  card.append(el('div',{class:'muted enc-foot',text:'Keyword interpretations, not measurements. Nothing was saved. Hover a row for the matched words; click it for the evidence.'}));
+  return card;
+}
+async function encodeDirect(text){
+  if(!state.evidence&&!state.journey){
+    pushLocal({role:'user',text});
+    pushLocal({role:'ai',text:'Add the notes to encode first (the + button: upload, paste or the sample field notes), or start a journey and add records.',actions:evidenceActions()});
+    return;
+  }
+  pushLocal({role:'user',text});
+  const waiting={role:'ai',typing:true};pushLocal(waiting);
+  try{
+    const ev=state.evidence?{text:state.evidence.text,name:state.evidence.name,consent:state.evidence.consent}:null;
+    const body=await api(threadURL(state.threadId||newId())+'/encoding',{method:'POST',body:JSON.stringify({evidence:ev})});
+    Object.assign(waiting,{typing:false,node:encodingTable({summary:body.summary,rows:body.rows})});
+  }catch(err){Object.assign(waiting,{typing:false,tone:'error',text:err.message});}
+  renderMessages();scrollToEnd();
+}
+
+// ---------- Sandbox: a hypothetical counterfactual, never shown as an observed result ----------
+const sbTrajectory=value=>Array.isArray(value)?value:Array.isArray(value?.trajectory)?value.trajectory:[];
+const sbPoint=point=>typeof point==='number'?point:(point?.adoption??point?.value??point?.adopters??null);
+const sbFinal=value=>{
+  if(typeof value?.final?.adoption==='number')return value.final.adoption;
+  if(typeof value?.final_adoption==='number')return value.final_adoption;
+  const t=sbTrajectory(value);const last=t.length?sbPoint(t[t.length-1]):null;return typeof last==='number'?last:null;
+};
+const sbText=item=>{
+  if(typeof item==='string')return item;
+  if(item?.parameter&&item?.name)return `${human(item.name)}: ${item.parameter} ${item.operation||''} ${item.value??''}`.replace(/\s+/g,' ').trim()+(item.rationale?` (${item.rationale})`:'');
+  const text=item?.text||item?.message||item?.claim||item?.title||JSON.stringify(item);
+  return (item?.target?`[${item.target}${item.messenger?', via '+item.messenger:''}] `:'')+text;
+};
+function sbChart(base,alt){
+  const a=sbTrajectory(base).map(sbPoint), b=sbTrajectory(alt).map(sbPoint);
+  if(!a.length&&!b.length)return null;
+  const W=320,H=90,n=Math.max(a.length,b.length,2),all=[...a,...b].filter(v=>typeof v==='number'),max=Math.max(...all,0.01);
+  const path=values=>values.map((v,i)=>typeof v==='number'?`${i?'L':'M'}${(i/(n-1)*W).toFixed(1)},${(H-v/max*H).toFixed(1)}`:'').join(' ');
+  const svg=svgNode('svg',{viewBox:`0 0 ${W} ${H}`,class:'sb-chart',role:'img','aria-label':'Baseline and hypothetical counterfactual adoption over model days'});
+  if(a.length)svg.append(svgNode('path',{d:path(a),class:'sb-base'}));
+  if(b.length)svg.append(svgNode('path',{d:path(b),class:'sb-alt'}));
+  return el('div',{},svg,el('div',{class:'muted sb-legend'},el('span',{class:'sb-key base'}),'baseline (as observed, modelled) ',el('span',{class:'sb-key alt'}),'hypothetical: no stoves'));
+}
+function sbList(title,items){
+  if(!Array.isArray(items)||!items.length)return null;
+  return el('div',{class:'sb-list'},el('b',{text:title}),el('ul',{},items.map(item=>el('li',{text:sbText(item)}))));
+}
+function sandboxCard(body){
+  const b=body||{}, card=el('div',{class:'run-card sandbox-card'});
+  card.append(el('div',{class:'sandbox-banner',role:'note'},icon('alert'),el('div',{},el('b',{text:'HYPOTHETICAL SCENARIO, not an observed result'}),
+    el('span',{text:' '+(b.banner||'This shows what the illustrative model gives if the stoves were not there. It is not data from the field and not a forecast.')}))));
+  if(b.hypothetical!==true)card.append(callout('warn','alert','The engine did not mark this result as hypothetical; treat it as hypothetical anyway.'));
+  if(b.summary)card.append(el('p',{text:sbText(b.summary)}));
+  const base=sbFinal(b.baseline), alt=sbFinal(b.counterfactual);
+  const diff=typeof b.difference==='number'?b.difference:(typeof b.difference?.final_adoption==='number'?b.difference.final_adoption:(base!=null&&alt!=null?alt-base:null));
+  card.append(el('table',{class:'enc-table sb-table'},el('tbody',{},
+    el('tr',{},el('th',{scope:'row',text:(b.baseline?.label||'Baseline (modelled from the notes)')+' · final adoption'}),el('td',{text:fmt(base)})),
+    el('tr',{class:'sb-hypo'},el('th',{scope:'row',text:'HYPOTHETICAL · '+(b.counterfactual?.label||'no stoves')+' · final adoption'}),el('td',{text:fmt(alt)})),
+    el('tr',{},el('th',{scope:'row',text:'Difference (hypothetical − baseline)'}),el('td',{text:diff==null?'—':(diff>0?'+':'')+diff.toFixed(3)})))));
+  if(b.difference&&typeof b.difference==='object'){
+    const d=b.difference, band=typeof d.final_adoption_lower==='number'&&typeof d.final_adoption_upper==='number'?`Difference at the 10th / 90th percentile runs: ${d.final_adoption_lower.toFixed(3)} / ${d.final_adoption_upper.toFixed(3)}. `:'';
+    if(band||d.note)card.append(el('div',{class:'muted',text:band+(d.note||'')}));
+  }
+  const chart=sbChart(b.baseline,b.counterfactual);if(chart)card.append(chart);
+  for(const [title,items] of [['Prebunking ideas (drafts for review)',b.prebunking||b.prebunks],['Counter-narratives (drafts for review)',b.counter_narratives],['Assumptions',b.assumptions],['Limits',b.limits]]){const list=sbList(title,items);if(list)card.append(list);}
+  if(b.run_id)card.append(el('div',{class:'muted',text:'Sandbox run '+b.run_id+' · kept apart from the journey\'s observed results'}));
+  return card;
+}
+async function runSandbox(){
+  const id=state.journey?.journey_id;
+  if(!id){pushLocal({role:'ai',tone:'error',text:'The sandbox needs a journey in this chat. Start one first (Skills, then Start a journey) and run its model stages.'});return;}
+  pushLocal({role:'user',text:'Sandbox: what if no stoves?'});
+  const waiting={role:'ai',typing:true};pushLocal(waiting);
+  try{
+    const body=await api('/engine/sandbox/counterfactual',{method:'POST',headers:state.token?{'X-NDIM-Access-Token':state.token}:{},body:JSON.stringify({journey_id:id,scenario:'no_stoves',workspace_id:state.workspace||undefined})});
+    Object.assign(waiting,{typing:false,node:sandboxCard(body)});
+  }catch(err){Object.assign(waiting,{typing:false,tone:'error',text:'The sandbox could not run: '+err.message});}
+  renderMessages();scrollToEnd();
+}
 
 function updateTurn(run){
   const index=state.runs.findIndex(item=>item.run_id===run.run_id);
@@ -511,6 +644,7 @@ function details(run){
 const NOTE = '(Note from the app, not typed by the researcher) ';
 const journeyURL = (path='') => threadURL(state.threadId)+'/journey'+path;
 const CONSENTS = [['','Choose permission…'],['research_use','Permission confirmed for research use'],['synthetic','Synthetic / demo data'],['unconfirmed','Permission not confirmed']];
+const ENCODERS = [['keyword','Keyword counting (offline, nothing leaves this computer)'],['claude','Claude reads the notes']];
 const TOPICS = [['clean_cooking','Clean cooking'],['vaccines','Vaccines'],['ai_education','AI in the classroom'],['just_transition','Just transition']];
 const GATE_LABEL = {eligible:'Passed the gate',review_before_accepting:'Check before accepting',blocked:'Blocked'};
 // Start a journey without the assistant: the card opens in a new chat; the researcher types the question.
@@ -555,7 +689,7 @@ function draftInput(key,props={}){
 }
 function journeyCard(){
   const j=state.journey, card=el('div',{class:'run-card ai-body journey-card',id:'journey-card'});
-  card.append(el('div',{class:'skill-line'},el('span',{class:'skill'},icon('flask'),'NDIM journey'),el('span',{text:j?'13 stages · field notes to policy draft':'proposed, not started'})));
+  card.append(el('div',{class:'skill-line'},el('span',{class:'skill'},icon('flask'),'NDIM journey'),el('span',{text:j?'13 stages · field notes to policy draft'+(j.encoder==='claude'?' · Claude reads the notes':''):'proposed, not started'})));
   if(state.journeyError)card.append(callout('error','alert',state.journeyError));
   // Over the internet a stage takes seconds; say so, so nobody clicks again (every button is disabled meanwhile).
   if(state.journeyBusy)card.append(el('div',{class:'callout'},el('span',{class:'st run'},icon('spin')),el('span',{text:'Working… this can take a few seconds.'})));
@@ -565,6 +699,7 @@ function journeyCard(){
   const latest=latestStage(j);
   if(latest)card.append(stageResult(j,latest,true));
   card.append(...nextPart(j));
+  card.append(el('div',{class:'actions'},el('button',{type:'button',class:'btn sandbox-btn',disabled:journeyLocked(),title:'Hypothetical only: shown apart from the observed results',onclick:runSandbox},icon('flask'),'Sandbox: what if no stoves?')));
   const earlier=j.stages.filter(row=>row.status==='done'&&(j.presentation.stages[row.id]?.explanation||j.presentation.stages[row.id]?.sentences.length)&&row.id!==latest);
   if(earlier.length)card.append(disclosure('more','journey:earlier',false,'Earlier stage results',...earlier.map(row=>stageResult(j,row.id,false))));
   return card;
@@ -576,13 +711,23 @@ function proposalPart(){
   const area=draftInput('question',{tag:'textarea',rows:'2',maxlength:'1000','aria-label':'Research question',placeholder:'e.g. How might trusted messengers change clean cooking adoption?'});
   if(state.journeyDraft.topic===undefined)state.journeyDraft.topic=p.topic||'clean_cooking';
   const topic=el('select',{'aria-label':'Topic',onchange:e=>{state.journeyDraft.topic=e.target.value;}},TOPICS.map(([v,t])=>el('option',{value:v,text:t})));topic.value=state.journeyDraft.topic;
+  // Who reads the notes at stage 4: the researcher's choice, fixed when the journey starts.
+  const claude=state.journeyGuide?.claude_encoder||{available:false,reason:'Checking whether Claude is set up…'};
+  if(state.journeyDraft.encoder===undefined||(!claude.available&&state.journeyDraft.encoder==='claude'))state.journeyDraft.encoder='keyword';
+  const encoder=el('select',{'aria-label':'Who reads the notes',onchange:e=>{state.journeyDraft.encoder=e.target.value;rerenderJourney();}},
+    ENCODERS.map(([v,t])=>el('option',{value:v,text:v==='claude'?`${t} (${claude.model||'Claude'})`:t,disabled:v==='claude'&&!claude.available})));
+  encoder.value=state.journeyDraft.encoder;
+  const encoderHint=state.journeyDraft.encoder==='claude'
+    ?'Accepted notes with research or synthetic permission and no personal-data flag are sent to Anthropic\'s API; the others keep keyword scores. Claude quotes its evidence and both scores are shown side by side.'
+    :(claude.available?'Nothing is sent anywhere. Choose Claude to have the notes read with understanding instead of word counting.':`Claude is not available: ${claude.reason}`);
   return [el('div',{class:'md',html:markdown(state.journeyGuide?.intro||'')}),
     el('div',{class:'review-form'},field('Your question, as the journey will use it (edit if needed)',area),
       field('Topic',topic,'Adds this topic\'s word lists to the keyword encoder (for example vaccine rumours or device access).'),
+      field('Who reads the notes (stage 4)',encoder,encoderHint),
       el('div',{class:'actions'},el('button',{type:'button',class:'btn primary',disabled:journeyLocked(),onclick:()=>{
         const question=(state.journeyDraft.question||'').trim();
         if(question.length<8){state.journeyError='The question needs at least 8 characters.';rerenderJourney();return;}
-        journeyAction(()=>post('',{question,topic:state.journeyDraft.topic||'clean_cooking'}),'The researcher confirmed the question in the journey card and the journey started. In two sentences, ask for their field notes, pasted in this chat: each story with its place, source and period. When they give them, call propose_journey_records; they set permission in the card.');
+        journeyAction(()=>post('',{question,topic:state.journeyDraft.topic||'clean_cooking',encoder:state.journeyDraft.encoder||'keyword'}),'The researcher confirmed the question in the journey card and the journey started. In two sentences, ask for their field notes, pasted in this chat: each story with its place, source and period. When they give them, call propose_journey_records; they set permission in the card.');
       }},icon('check'),'Confirm question')))];
 }
 function progressPart(j){
@@ -600,8 +745,8 @@ function stageResult(j,id,current){
     STAGE_MATH[id]?el('button',{type:'button',class:'btn ghost small',onclick:()=>openGuide(STAGE_MATH[id])},icon('cap'),'The math behind this step'):null);
 }
 function nextPart(j){
-  if(!j.records.length)return [evidenceForm()];
-  if(j.records.some(record=>!record.review)||j.next_stage==='repository')return [decisionsForm(j)];
+  if(!j.records.length)return [evidenceForm(),recordingPart(j)];
+  if(j.records.some(record=>!record.review)||j.next_stage==='repository')return [decisionsForm(j),recordingPart(j)];
   const next=j.next_stage, regional=j.stages.find(row=>row.id==='regional');
   const parts=[];
   if(next==='digital')parts.push(observationsForm());
@@ -609,6 +754,7 @@ function nextPart(j){
     el('div',{class:'actions'},el('button',{type:'button',class:'btn primary',disabled:journeyLocked(),onclick:()=>journeyAction(()=>post('/stages/policy',{}),null)},icon('check'),'Approve export'))));
   else if(next){const row=j.stages.find(item=>item.id===next);parts.push(el('div',{class:'actions'},runButton(row,true)));}
   else parts.push(el('p',{class:'muted',text:'All required stages are done.'}));
+  if(next==='encoding')parts.push(recordingPart(j)); // evidence can still be added until the notes are read
   if(regional.status!=='done'&&!['intake','gate','repository','encoding'].includes(next||'')&&j.stages.find(row=>row.id==='encoding').status==='done')
     parts.push(el('div',{class:'actions'},runButton(regional,false,'Run regional analysis (optional)')));
   // Optional after stage 5: Sobol sensitivity analysis (about 11,000 runs), so the researcher chooses it.
@@ -663,21 +809,212 @@ function evidenceForm(){
         journeyAction(()=>post('/records',{records}),null).then(()=>{if(state.journey?.records.length)state.tourRecords=null;});
       }},icon('check'),'Add to journey')));
 }
+// ---------- recordings ----------
+// An interview or focus-group recording becomes evidence only through a transcript the researcher reviewed. NDIM's
+// models cannot hear audio: a speech-to-text engine (backend/app/transcription.py) writes a draft, the researcher
+// corrects it, removes personal details, sets place, period and permission (and an English translation when it is not
+// English), and only then is it added with the journey's evidence endpoint, where the gate and their decision apply.
+// The audio stays in this page's memory until the draft is made; the engine keeps no copy.
+const REC_TYPES = '.mp3,.m4a,.mp4,.wav,.ogg,.oga,.opus,.webm,.flac,.aac,audio/*';
+const REC_LANGUAGES = [['en','English'],['rw','Kinyarwanda'],['fr','French'],['other','Other']];
+function recState(){return state.recording||(state.recording={status:'idle',language:'auto',engine:'auto',confirmSend:false,file:null,engines:undefined,error:null,draft:null,form:{}});}
+function recReset(){const r=state.recording;if(r?.recorder?.state==='recording')r.recorder.stop();clearInterval(r?.timer);if(r?.audioURL)URL.revokeObjectURL(r.audioURL);state.recording=null;}
+async function recLoadStatus(){
+  const r=recState();r.engines=null;
+  try{r.engines=await api('/engine/transcribe/status?language='+encodeURIComponent(r.language),{headers:personalHeaders()});}
+  catch(err){r.engines={available:false,reason:err.message,engines:[]};}
+  rerenderJourney();
+}
+function recEngine(r){
+  const s=r.engines;if(!s?.available)return null;
+  return s.engines.find(e=>e.available&&(r.engine==='auto'||e.id===r.engine))||null;
+}
+function recSet(file){
+  const r=recState(), s=r.engines, mb=file.size/1048576;
+  r.error=null;
+  if(s&&mb>s.max_upload_mb)r.error=`This recording is ${mb.toFixed(1)} MB; this engine takes up to ${s.max_upload_mb} MB. Split or compress it (e.g. MP3 at 64 kbit/s).`;
+  r.file=r.error?null:file;rerenderJourney();
+}
+async function recStartRecording(){
+  const r=recState();r.error=null;
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({audio:true});
+    const type=['audio/webm;codecs=opus','audio/ogg;codecs=opus','audio/mp4'].find(t=>MediaRecorder.isTypeSupported?.(t))||'';
+    const recorder=new MediaRecorder(stream,type?{mimeType:type}:{}), chunks=[];
+    recorder.ondataavailable=e=>{if(e.data.size)chunks.push(e.data);};
+    recorder.onstop=()=>{
+      stream.getTracks().forEach(t=>t.stop());clearInterval(r.timer);
+      if(state.recording!==r)return;
+      const mime=recorder.mimeType||type||'audio/webm', ext=mime.includes('mp4')?'m4a':mime.includes('ogg')?'ogg':'webm';
+      r.recorder=null;recSet(new File(chunks,`recording-${new Date().toISOString().slice(0,16).replace(/[:T]/g,'-')}.${ext}`,{type:mime.split(';')[0]}));
+    };
+    recorder.start(1000);r.recorder=recorder;r.started=Date.now();r.file=null;
+    r.timer=setInterval(()=>{const t=$('rec-timer');if(t){const s=Math.round((Date.now()-r.started)/1000);t.textContent=`Recording… ${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`;}},1000);
+    rerenderJourney();
+  }catch(err){r.error=`The microphone could not be used (${err.message||err.name}). Choose a file instead.`;rerenderJourney();}
+}
+function recTranscribe(){
+  const r=recState(), engine=recEngine(r);
+  if(!r.file||!engine||r.status!=='idle')return;
+  if(engine.sends_audio_to&&!r.confirmSend){r.error=`Confirm that the people recorded agreed to the audio being sent to ${engine.sends_audio_to}.`;rerenderJourney();return;}
+  const form=new FormData();
+  form.append('file',r.file,r.file.name);form.append('language',r.language);form.append('engine',r.engine);
+  form.append('send_confirmed',engine.sends_audio_to&&r.confirmSend?'true':'false');
+  const xhr=new XMLHttpRequest();
+  xhr.open('POST',apiBase+'/engine/transcribe');
+  const extra={...personalHeaders(),...(state.token?{'X-NDIM-Agent-Token':state.token}:{})};
+  Object.entries(extra).forEach(([k,v])=>xhr.setRequestHeader(k,v));
+  r.status='uploading';r.progress=0;r.error=null;rerenderJourney();
+  const paint=()=>{const bar=$('rec-progress'),label=$('rec-progress-label');if(bar)bar.value=r.progress;if(label)label.textContent=r.status==='uploading'?`Sending the recording… ${r.progress}%`:`Transcribing with ${engine.label}… a long recording can take a few minutes.`;};
+  xhr.upload.onprogress=e=>{if(e.lengthComputable){r.progress=Math.round(100*e.loaded/e.total);paint();}};
+  xhr.upload.onload=()=>{r.status='transcribing';r.progress=100;rerenderJourney();};
+  xhr.onerror=()=>{r.status='idle';r.error='The engine could not be reached. Check your connection and try again.';rerenderJourney();};
+  xhr.onload=()=>{
+    let body=null;try{body=JSON.parse(xhr.responseText);}catch{}
+    if(xhr.status>=400||!body){
+      r.status='idle';
+      r.error=typeof body?.detail==='string'?body.detail:Array.isArray(body?.detail)?body.detail.map(d=>d.msg||String(d)).join('; '):`The engine returned ${xhr.status}. Please retry.`;
+      rerenderJourney();return;
+    }
+    r.status='review';r.draft=body;r.translation=null;
+    const own=state.journeyDraft.records?.[0]||{};
+    r.form={text:body.text,language:body.language,source_type:'interview',label:'',admin_unit:own.admin_unit||'',
+      period:own.period||'',consent:'',reviewed_by:'',reviewed:false,translation_en:'',translation_checked_by:''};
+    // The recording stays in this page's memory only, for listening back while correcting; it is dropped on add or discard.
+    r.audioURL=URL.createObjectURL(r.file);
+    rerenderJourney();
+  };
+  xhr.send(form);
+}
+async function recTranslate(){
+  const r=recState(), f=r.form;
+  if(!f.text.trim()){r.error='Correct the transcript first: the translation is made from it.';rerenderJourney();return;}
+  if(!f.consent){r.error='Choose the permission first: it decides whether the text may be sent to Claude.';rerenderJourney();return;}
+  r.error=null;r.translating=true;rerenderJourney();
+  try{
+    const body=await api('/engine/transcribe/translate',{method:'POST',body:JSON.stringify({text:f.text.trim(),source_language:f.language==='en'?'other':f.language,
+      consent:f.consent,topic:state.journey?.topic||'clean_cooking'})});
+    r.translation=body;f.translation_en=body.translation;
+  }catch(err){r.error=err.message;}
+  r.translating=false;rerenderJourney();
+}
+async function recAdd(){
+  const r=recState(), f=r.form, d=r.draft;
+  const need=[[!f.text.trim(),'the transcript'],[!f.label.trim(),'a source label'],[!f.admin_unit.trim(),'the place'],[!f.period.trim(),'the period'],
+    [!f.consent,'the permission'],[!f.reviewed_by.trim(),'who reviewed it'],[!f.reviewed,'your confirmation that you checked the transcript']].filter(([m])=>m).map(([,t])=>t);
+  if(f.language!=='en'&&(!f.translation_en.trim()||!f.translation_checked_by.trim()))need.push('the English translation and who checked it');
+  if(need.length){r.error=`Before adding it, give ${need.join(', ')}.`;rerenderJourney();return;}
+  r.error=null;
+  let built;
+  try{
+    built=await api('/engine/transcribe/record',{method:'POST',body:JSON.stringify({text:f.text.trim(),language:f.language,source_type:f.source_type,label:f.label.trim(),
+      admin_unit:f.admin_unit.trim(),period:f.period.trim(),consent:f.consent,engine:d.engine,model:String(d.model).slice(0,120),audio_sha256:d.audio_sha256,
+      reviewed_by:f.reviewed_by.trim(),transcript_reviewed:true,
+      ...(f.language!=='en'?{translation_en:f.translation_en.trim(),translation_checked_by:f.translation_checked_by.trim(),
+        translation_engine:r.translation?.engine||'human',...(r.translation?{translation_model:String(r.translation.model).slice(0,120)}:{})}:{})})});
+  }catch(err){r.error=err.message;rerenderJourney();return;}
+  const kept=state.journeyDraft.records;
+  await journeyAction(()=>post('/records',{records:[built.record]}),null);
+  if(!state.journeyError){recReset();if(kept)state.journeyDraft.records=kept;rerenderJourney();}
+}
+function recordingPart(j){
+  const r=recState();
+  if(r.engines===undefined)recLoadStatus();
+  const s=r.engines, engine=recEngine(r), busy=r.status==='uploading'||r.status==='transcribing';
+  const body=[el('p',{class:'muted',text:'NDIM cannot listen to audio. A speech-to-text model writes a draft transcript; you correct it, and only then is it added to the journey as evidence, where the gate and your accept or reject decision apply as for any note. The audio is not kept.'})];
+  if(r.error)body.push(callout('error','alert',r.error));
+  if(r.status==='review')body.push(...recReview(r));
+  else if(s===null||s===undefined)body.push(el('p',{class:'muted',text:'Checking which speech-to-text engine is available…'}));
+  else if(!s.available)body.push(callout('warn','alert',s.reason),el('div',{class:'jc-row'},field('Language spoken',(()=>{const sel=el('select',{onchange:e=>{r.language=e.target.value;recLoadStatus();}},
+    [['auto','Detect automatically'],...REC_LANGUAGES].map(([v,t])=>el('option',{value:v,text:t})));sel.value=r.language;return sel;})())));
+  else if(busy)body.push(el('div',{class:'rec-progress',role:'status','aria-live':'polite'},
+    el('progress',{id:'rec-progress',max:'100',value:String(r.progress),'aria-label':'Upload progress',...(r.status==='transcribing'?{value:null}:{})}),
+    el('span',{id:'rec-progress-label',text:r.status==='uploading'?`Sending the recording… ${r.progress}%`:`Transcribing with ${engine?.label||'the engine'}… a long recording can take a few minutes.`})));
+  else{
+    const available=s.engines.filter(e=>e.available);
+    const where=engine?(engine.sends_audio_to?`The audio will be sent to ${engine.sends_audio_to} (${engine.label}, ${engine.model}) and not kept by NDIM.`:`Transcribed on this computer (${engine.label}, ${engine.model}); the audio does not leave it.`):'';
+    const picker=available.length>1?field('Speech-to-text engine',(()=>{const sel=el('select',{onchange:e=>{r.engine=e.target.value;r.confirmSend=false;rerenderJourney();}},
+      [['auto',`Automatic (${available[0].label})`],...available.map(e=>[e.id,e.label+(e.sends_audio_to?` (sends audio to ${e.sends_audio_to})`:' (offline)')])].map(([v,t])=>el('option',{value:v,text:t})));sel.value=r.engine;return sel;})()):null;
+    const input=el('input',{type:'file',accept:REC_TYPES,onchange:e=>{const file=e.target.files[0];if(file)recSet(file);}});
+    const lang=el('select',{onchange:e=>{r.language=e.target.value;r.engine='auto';r.confirmSend=false;recLoadStatus();}},[['auto','Detect automatically'],...REC_LANGUAGES].map(([v,t])=>el('option',{value:v,text:t})));lang.value=r.language;
+    const canRecord=!!(window.MediaRecorder&&navigator.mediaDevices?.getUserMedia);
+    body.push(el('p',{class:'small',text:`${where} Formats: MP3, M4A, WAV, OGG, WebM, FLAC; up to ${s.max_upload_mb} MB${available.some(e=>e.sends_audio_to)?` (${s.remote_max_mb} MB online)`:''}.`}),
+      picker,
+      el('div',{class:'jc-row'},field('Recording file',input,r.file?`Ready: ${r.file.name} (${(r.file.size/1048576).toFixed(1)} MB)`:null),
+        field('Language spoken',lang,'Choose Kinyarwanda for Kinyarwanda recordings: they go to a model trained on Kinyarwanda (plain Whisper does not know it).')),
+      canRecord?el('div',{class:'actions'},r.recorder
+        ?[el('span',{id:'rec-timer',class:'small',role:'status',text:'Recording…'}),el('button',{type:'button',class:'btn',onclick:()=>r.recorder.stop()},icon('stop'),'Stop recording')]
+        :el('button',{type:'button',class:'btn ghost small',onclick:recStartRecording},icon('plus'),'Or record here with the microphone')):null,
+      engine?.sends_audio_to?el('label',{class:'jc-choice'},el('input',{type:'checkbox',checked:r.confirmSend,onchange:e=>{r.confirmSend=e.target.checked;}}),
+        el('span',{text:`The people recorded agreed to this recording being transcribed, and to the audio being sent to ${engine.sends_audio_to} for it.`})):null,
+      el('div',{class:'actions'},el('button',{type:'button',class:'btn primary',disabled:!r.file||!!r.recorder||journeyLocked(),onclick:recTranscribe},icon('file'),'Transcribe a draft')));
+  }
+  return disclosure('more rec-part','journey:recording',r.status!=='idle'||!!r.file,'Add a recording (interview or focus group)',el('div',{class:'review-form'},...body));
+}
+function recTranslatePart(r){
+  const engines=(r.engines?.translation||[]).filter(e=>e.available), t=r.translation;
+  const info=engines.length?`Drafted by ${engines.map(e=>e.label+(e.sends_text_to?` (sends the text to ${e.sends_text_to}, only with research or synthetic permission and no personal-data flag)`:' (offline)')).join(', or else ')}.`
+    :'No machine translation is set up here: type the English yourself.';
+  return el('div',{class:'rec-translate'},
+    el('div',{class:'actions'},el('button',{type:'button',class:'btn',disabled:!engines.length||r.translating||journeyLocked(),onclick:recTranslate},icon(r.translating?'spin':'spark'),
+      r.translating?'Translating…':t?'Draft the translation again':'Draft an English translation'),el('small',{class:'muted',text:info})),
+    t?el('p',{class:'small muted',text:`English draft by ${t.engine_label} (${t.model}). It is a draft: check it sentence by sentence.`}):null,
+    t?el('ul',{class:'rec-warnings'},t.warnings.map(text=>el('li',{},callout('warn','alert',text)))):null);
+}
+function recReview(r){
+  const d=r.draft, f=r.form;
+  const bind=(key,props)=>{const input=el(props.tag||'input',{...props,tag:null,oninput:e=>{f[key]=e.target.value;}});input.value=f[key]??'';return input;};
+  const select=(key,options,rerender)=>{const s=el('select',{onchange:e=>{f[key]=e.target.value;if(rerender)rerenderJourney();}},options.map(([v,t])=>el('option',{value:v,text:t})));s.value=f[key];return s;};
+  const minutes=d.duration_seconds!=null?`${Math.floor(d.duration_seconds/60)} min ${Math.round(d.duration_seconds%60)} s`:'unknown length';
+  const unsure=d.segments.filter(x=>x.low_confidence).length;
+  return [
+    el('b',{text:'Draft transcript: check it against the recording'}),
+    el('ul',{class:'rec-warnings'},d.warnings.map(text=>el('li',{},callout('warn','alert',text)))),
+    r.audioURL?el('audio',{controls:true,preload:'metadata',src:r.audioURL,class:'rec-audio','aria-label':'The recording, to listen back (kept only in this page)'}):null,
+    f.language!=='en'?callout('warn','alert',`Machine transcription and translation of ${f.language==='rw'?'Kinyarwanda':'this language'} can be wrong. A ${f.language==='rw'?'Kinyarwanda':''} speaker must check the transcript against the recording and the English against the transcript before you add it.`.replace('A  speaker','A speaker')):null,
+    el('p',{class:'small muted',text:`${d.engine_label} · ${d.model} · ${minutes} · heard: ${d.detected_language||'unknown'}${d.language_probability!=null?` (${Math.round(d.language_probability*100)}%)`:''} · audio SHA-256 ${d.audio_sha256.slice(0,12)}… · audio not kept`}),
+    d.segments.length?disclosure('more','journey:recording:segments',false,`Timed passages (${d.segments.length}${unsure?`, ${unsure} unsure`:''})`,
+      el('ol',{class:'rec-segments'},d.segments.map(x=>el('li',{class:x.low_confidence?'unsure':null},el('small',{class:'muted',text:`${x.start.toFixed(1)}–${x.end.toFixed(1)} s${x.low_confidence?' · unsure':''} `}),el('span',{text:x.text}))))):null,
+    f.language==='en'?field('Transcript (edit it: correct words, mark speakers, replace names with [name])',bind('text',{tag:'textarea',rows:'8',maxlength:'20000'}))
+      :el('div',{class:'rec-pair'},
+        field(`Transcript in ${f.language==='rw'?'Kinyarwanda':'the original language'} (edit it: correct words, mark speakers, replace names with [name])`,bind('text',{tag:'textarea',rows:'10',maxlength:'20000'})),
+        field('English translation (edit it; a person who reads the language checks it)',bind('translation_en',{tag:'textarea',rows:'10',maxlength:'20000',placeholder:'Type the translation, or draft one below and correct it.'}))),
+    f.language==='en'?null:recTranslatePart(r),
+    el('div',{class:'jc-row'},field('Source label',bind('label',{maxlength:'60',placeholder:'e.g. Interview 3'})),
+      field('Type',select('source_type',[['interview','Interview'],['focus_group','Focus group']])),
+      field('Language of the transcript',select('language',REC_LANGUAGES,true))),
+    el('div',{class:'jc-row'},field('Place',bind('admin_unit',{placeholder:'e.g. Kicukiro / Niboye'})),field('Period',bind('period',{placeholder:'e.g. 2026-Q2'})),
+      field('Permission',select('consent',CONSENTS))),
+    f.language==='en'?null:el('div',{class:'jc-row'},
+      field('Translation checked by',bind('translation_checked_by',{placeholder:'Name of the person who read both texts'}),'Required. Trust, barrier and theme scores read the English; sentiment reads the original.')),
+    el('div',{class:'jc-row'},field('Transcript reviewed by',bind('reviewed_by',{maxlength:'60',placeholder:'Your name or initials'}))),
+    el('label',{class:'jc-choice'},el('input',{type:'checkbox',checked:f.reviewed,onchange:e=>{f.reviewed=e.target.checked;}}),
+      el('span',{text:'I listened to the recording, corrected this transcript and removed personal details.'})),
+    el('p',{class:'small muted',text:'The record\'s source will say it was transcribed from audio by this engine and reviewed by you.'}),
+    el('div',{class:'actions'},
+      el('button',{type:'button',class:'btn',onclick:()=>{recReset();rerenderJourney();}},icon('trash'),'Discard draft'),
+      el('button',{type:'button',class:'btn primary',disabled:journeyLocked(),onclick:recAdd},icon('check'),'Add as evidence'))];
+}
 function decisionsForm(j){
   const d=state.journeyDraft.decisions||(state.journeyDraft.decisions={});
   const rows=j.records.map(record=>{
-    const g=record.gate, flags=[...g.blockers,...g.warnings,...g.pii_flags,...g.quality_flags];
+    const g=record.gate, flags=[...g.blockers,...g.warnings,...(g.pii_flags||[]),...(g.quality_flags||[])];
+    const flagged=!!((g.pii_flags||[]).length||(g.sensitive_flags||[]).length||(g.injection_flags||[]).length);
     const blocked=g.gate==='blocked', value=record.review?.decision||d[record.record_id]||'';
     const choice=(v,label)=>el('label',{class:'jc-choice'},el('input',{type:'radio',name:'decide-'+record.record_id,value:v,disabled:(blocked&&v==='accept')||!!record.review,checked:value===v,onchange:()=>{d[record.record_id]=v;}}),el('span',{text:label}));
     return el('div',{class:'jc-record'},el('div',{},el('b',{text:record.admin_unit}),el('small',{class:'muted',text:` · ${record.source_name} · ${record.period} · ${human(record.consent)}`})),
       el('p',{text:record.excerpt+(record.excerpt.length>=160?'…':'')}),
       record.translation_excerpt?el('p',{class:'muted',text:`English translation (checked by ${record.translation_checked_by}): ${record.translation_excerpt}${record.translation_excerpt.length>=160?'…':''}`}):null,
       el('div',{class:'small',text:`${GATE_LABEL[g.gate]||g.gate}${flags.length?': '+flags.join('; '):''}`}),
-      el('div',{class:'jc-row'},choice('accept','Accept'),choice('reject','Reject')));
+      el('div',{class:'jc-row'},choice('accept','Accept'),choice('reject','Reject')),
+      flagged&&!record.review?field('Reason for accepting despite the flags (required to accept, at least 8 characters)',
+        el('input',{type:'text',value:d['reason:'+record.record_id]||'',placeholder:'e.g. name removed from the transcript; consent form covers it',oninput:e=>{d['reason:'+record.record_id]=e.target.value;}})):null);
   });
   return el('div',{class:'review-form'},el('b',{text:'Accept or reject each record'}),el('p',{class:'muted',text:'Only accepted records reach any model. Decisions are frozen once encoding runs.'}),...rows,
     el('div',{class:'actions'},el('button',{type:'button',class:'btn primary',disabled:journeyLocked(),onclick:()=>{
-      const decisions=j.records.filter(r=>!r.review&&d[r.record_id]).map(r=>({record_id:r.record_id,decision:d[r.record_id]}));
+      const decisions=j.records.filter(r=>!r.review&&d[r.record_id]).map(r=>({record_id:r.record_id,decision:d[r.record_id],...((d['reason:'+r.record_id]||'').trim()?{reason:d['reason:'+r.record_id].trim()}:{})}));
+      const missing=j.records.filter(r=>!r.review&&d[r.record_id]==='accept'&&((r.gate.pii_flags||[]).length||(r.gate.sensitive_flags||[]).length||(r.gate.injection_flags||[]).length)&&(d['reason:'+r.record_id]||'').trim().length<8);
+      if(missing.length){state.journeyError=`Give a reason (at least 8 characters) for accepting the flagged record(s) from ${missing.map(r=>r.admin_unit).join(', ')}, or reject them.`;rerenderJourney();return;}
       if(!decisions.length){state.journeyError='Choose Accept or Reject for at least one record.';rerenderJourney();return;}
       journeyAction(()=>post('/review',decisions),null);
     }},icon('check'),'Save decisions')));
@@ -736,6 +1073,7 @@ function skillItems(filter=''){
   const items=[];
   for(const skill of SKILLS)items.push({section:'Skills',label:skill.name,desc:skill.desc,slash:'/'+skill.id,active:!state.lesson&&state.skill===skill.id,pick:()=>{state.skill=skill.id;state.lesson=null;}});
   for(const lesson of state.lessons)items.push({section:'Guided labs',label:`Lab ${lesson.number} · ${lesson.title}`,desc:`${lesson.subtitle} · ${lesson.duration}`,slash:'/lab'+Number(lesson.number),active:state.lesson?.id===lesson.id,pick:()=>startLab(lesson)});
+  items.push({section:'Sandbox',label:'Sandbox: what if no stoves?',desc:state.journey?'A hypothetical counterfactual for this chat\'s journey, kept apart from observed results':'Needs a journey in this chat',slash:'/sandbox',pick:runSandbox});
   items.push({section:'Tools',label:'Guided tour',desc:'The whole journey with Back and Next, on sample or your own data',slash:'/tour',pick:startTour});
   items.push({section:'Tools',label:'Start a journey',desc:'Field notes to a policy draft, 13 stages, step by step',slash:'/journey',pick:()=>startJourney()});
   items.push({section:'Tools',label:'Workbench',desc:'Inspect, adjust and re-plan experiments',slash:'/workbench',pick:()=>openPanel('workbench')});
@@ -748,7 +1086,7 @@ function fillMenu(menu,items,{onPick,activeIndex=-1}={}){
   items.forEach((item,index)=>{
     if(item.section!==section){menu.append(el('div',{class:'section',text:item.section}));section=item.section;}
     menu.append(el('button',{type:'button',role:'menuitem',class:index===activeIndex?'active':'',onclick:()=>{item.pick();onPick?.();closeMenus();renderSkill();renderAttachments();$('prompt').focus();}},
-      icon(item.section==='Skills'?'spark':item.section==='Tools'?(item.slash==='/library'?'book':'flask'):'cap'),el('span',{},item.label,el('small',{text:item.desc})),item.active?icon('check','tick'):el('kbd',{text:item.slash})));
+      icon(item.section==='Skills'?'spark':item.section==='Sandbox'?'flask':item.section==='Tools'?(item.slash==='/library'?'book':'flask'):'cap'),el('span',{},item.label,el('small',{text:item.desc})),item.active?icon('check','tick'):el('kbd',{text:item.slash})));
   });
   if(!items.length)menu.append(el('div',{class:'section',text:'No matching skill'}));
 }
@@ -832,7 +1170,7 @@ function renderAISettings(){
     const local=()=>{keyRow.hidden=keyNote.hidden=['ollama','lmstudio'].includes(provider.value);};  // local models need no key
     provider.addEventListener('change',local);local();
     box.append(el('label',{},'Provider',provider),keyRow,el('div',{class:'row'},model,el('button',{type:'button',class:'btn primary',onclick:async()=>{
-      try{state.agent=await api('/agent/config',{method:'POST',body:JSON.stringify({provider:provider.value,api_key:key.value.trim()||null,model:model.value.trim()||null})});loadAgent();note.textContent=state.agent.available?'Saved. The assistant is on.':state.agent.reason;render();loadThreads();renderAISettings();}
+      try{state.agent=await api('/agent/config',{method:'POST',body:JSON.stringify({provider:provider.value,api_key:key.value.trim()||null,model:model.value.trim()||null})});loadAgent();state.journeyGuide=null;note.textContent=state.agent.available?'Saved. The assistant is on.':state.agent.reason;render();loadThreads();renderAISettings();}
       catch(err){note.textContent=err.message;}
     }},'Save')),note,keyNote);
   }
@@ -925,6 +1263,7 @@ async function send(text){
   if(!state.personal?.key&&state.agent?.personal&&MODEL_WISH.test(text)&&MODEL_NAME.test(text))return aboutModels(text);
   // Labs keep their fixed question and check, so they plan directly even when the assistant is on.
   if(agentOn()&&!state.lesson)return sendAgent(text);
+  if(state.skill==='encoding'&&!state.lesson)return encodeDirect(text);
   if(ABOUT.test(text))return aboutNDIM(text);
   if(text.length<8){pushLocal({role:'user',text});pushLocal({role:'ai',text:'Could you ask that as a research question? For example: “What trust signals and barriers appear in these field notes?” or “What if the intervention were weaker?”'});return;}
   if(!state.evidence){
@@ -1061,6 +1400,7 @@ async function sendAgent(text,{hidden=false}={}){
           const entry=chips.get(event.id);
           if(entry){const done=toolChip(event.name,event.ok?'done':'err',event.ok?toolLabel(entry.call):(event.error||'Tool error'));entry.chip.replaceWith(done);entry.chip=done;}
           if(event.meta?.library)body.append(refs(event.meta.library));
+          if(event.meta?.encoding)body.append(encodingTable(event.meta.encoding));
           if(event.meta?.journey){try{await syncJourney(await api(threadURL(threadId)));}catch{}$('journey-card')?.remove();body.append(journeyCard());}
           if(event.meta?.run_id&&!event.meta.reference){
             try{const run=await api(runsURL(event.meta.run_id));if(!state.runs.some(item=>item.run_id===run.run_id))state.runs.push(run);body.append(runCard(run));}catch{}

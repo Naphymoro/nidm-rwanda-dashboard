@@ -70,6 +70,8 @@ def _adoption_forward_py(beta: float, gamma: float, delta: float, horizon: int =
 
 
 def _fallback_bayesian(data: List[float], priors: Dict | None = None) -> Dict:
+    """Placeholder used only when Pyro is unavailable on the /bayesian and /simulate-priors routes. It does not fit the
+    data (it reads only the first and last values); the journey no longer calls it."""
     if not data:
         data = [0.1, 0.12, 0.15]
     start = float(data[0])
@@ -98,7 +100,10 @@ def _fallback_bayesian(data: List[float], priors: Dict | None = None) -> Dict:
         },
         "diagnostics": {
             "fallback": True,
-            "warning": "Pyro/Torch unavailable. Used deterministic moment-based posterior approximation.",
+            "warning": "Pyro/Torch unavailable. NOT A FIT: the parameters are fixed prior means shifted by the change from "
+                       "the first to the last value, and the band is a fixed width, not a posterior interval. The journey's "
+                       "bayes stage uses modelling.fit_adoption_series (least squares, Bass with discontinuance) instead.",
+            "fitted": False,
             "horizon": len(data),
         },
     }

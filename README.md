@@ -41,6 +41,11 @@ journey with Back and Next, on synthetic data or your own notes.
   recruiting strategies (random, best connected, bridges) are compared.
 - **Kinyarwanda**: notes in Kinyarwanda need an English translation checked by a person; sentiment reads the original
   with an AfriSenti-trained classifier.
+- **Recordings** (journey card → *Add a recording*): an interview or focus-group recording (MP3, M4A, WAV, OGG, WebM,
+  FLAC, or recorded in the browser) becomes a **draft** transcript the researcher corrects, with the recording playing
+  beside it; non-English recordings get an English translation drafted side by side. Only after they confirm the review,
+  set place, period and permission (and name who checked the translation) is it added as evidence, where the gate and
+  their decision apply as for any note. The audio is never stored. See *Recordings* below.
 
 ## The model, honestly
 
@@ -87,13 +92,48 @@ Or without Docker: `cd backend && pip install -r requirements.txt && python -m u
 To use an AI model locally, open AI settings in the Studio (Ollama, LM Studio or an API key), or set
 `NDIM_AGENT_PROVIDER` and the provider's key.
 
+### Claude as NDIM's engine
+
+With an Anthropic key (AI settings → Anthropic, or `ANTHROPIC_API_KEY`), Claude runs the research assistant and can read
+the field notes:
+
+- **Research assistant**: Claude plans, calls the engine's tools, runs the computing stages and explains the math. The
+  researcher's decisions (accept/reject, field observations, approving the export) stay on buttons Claude cannot press.
+- **Who reads the notes (stage 4)**: chosen by the researcher when a journey starts. *Keyword counting* is offline and the
+  default. *Claude reads the notes* sends each accepted record with research or synthetic permission and no
+  personal-data flag to Anthropic's API; the others keep keyword scores, with the reason shown. Claude scores trust,
+  barriers, themes and the inoculation diagnosis, quoting the words it relied on; quotes not found in the note are
+  removed and confidence lowered. The model levers come from the same fixed formulas as the keyword path, and both
+  scores are shown side by side.
+- **Model**: Claude Haiku 5.5 (`claude-haiku-5-5`) by default; set `NDIM_CLAUDE_MODEL` (note reader) or
+  `NDIM_AGENT_MODEL` (assistant) for another Claude model.
+- **Hosted engines** never spend the operator's key on visitors' notes unless `NDIM_CLAUDE_ENCODER_PUBLIC=1`.
+
+### Recordings: speech-to-text and translation
+
+`backend/app/transcription.py`: `GET /engine/transcribe/status?language=`, `POST /engine/transcribe` (multipart: `file`,
+`language` auto/en/rw/fr/other, `engine`, `send_confirmed`), `POST /engine/transcribe/translate`, and
+`POST /engine/transcribe/record` (builds the evidence record; the Studio adds it with the journey's evidence endpoint).
+Drafts are never added to a journey and the audio is deleted before the response (only its SHA-256 is kept, in the
+record's source). Uploads follow `NDIM_MAX_UPLOAD_MB`; online engines take up to 25 MB.
+
+| Language | Engines, in order (each optional) |
+|---|---|
+| English, French, other | 1. Whisper large v3 turbo on **Workers AI** through the NDIM Worker (hosted engine; `NDIM_AI_TOKEN` + `NDIM_AI_BASE_URL`, capped per day). 2. **faster-whisper** on this computer (`NDIM_WHISPER_MODEL`, default `small`). 3. **OpenAI** `whisper-1` with the researcher's OpenAI key (AI settings, `OPENAI_API_KEY`, or their own key; a hosted engine needs `NDIM_TRANSCRIBE_OPENAI_PUBLIC=1` to use its operator's key). |
+| Kinyarwanda | Only a model trained on Kinyarwanda: [`leophill/whisper-large-v3-turbo-sw-kinyarwanda-ct2`](https://huggingface.co/leophill/whisper-large-v3-turbo-sw-kinyarwanda-ct2) on faster-whisper (Apache-2.0, 1.6 GB, 500 h of Kinyarwanda; `NDIM_WHISPER_RW_MODEL`). Plain Whisper does not know Kinyarwanda, so without this model a Kinyarwanda recording is refused (503), never sent to Whisper. |
+| Translation to English | 1. **Claude** with the Anthropic key of the Claude note reader, under the same rule: only research-use or synthetic text without a personal-data flag. 2. [**NLLB-200 distilled 600M**](https://huggingface.co/facebook/nllb-200-distilled-600M) on this computer (**CC-BY-NC-4.0: non-commercial use only**), run through CTranslate2 from an int8 conversion (`JustFrederik/nllb-200-distilled-600M-ct2-int8`, `NDIM_NLLB_MODEL`), because the official files need torch 2.6 to load. Workers AI's translation model (m2m100) has no Kinyarwanda. Otherwise the researcher types it. Every machine translation is a draft: the record needs the name of the person who checked it. |
+
+Sending audio off the computer needs the researcher's confirmation that the people recorded agreed. `NDIM_TRANSCRIBE_ENGINES`
+(e.g. `local`) narrows the engines. The local engines are optional extras, not in the Cloud image:
+`pip install -r backend/requirements-audio.txt` (models download on first use).
+
 ## Tests
 
 Run in the engine image (no local Python setup needed):
 
 ```bash
 docker run --rm -v $PWD:/src -w /src ndim-engine sh -c \
-  'for t in test_encoder test_sensitivity test_model_soundness test_math_guide test_agent test_engine test_journey test_cors test_mirror test_network_model test_research; do python scripts/$t.py; done'
+  'for t in test_claude test_transcription test_encoder test_sensitivity test_model_soundness test_math_guide test_agent test_engine test_journey test_cors test_mirror test_network_model test_research; do python scripts/$t.py; done'
 ```
 
 The suites cover the journey end to end (all eight sample datasets), model properties (shares stay valid, level rises

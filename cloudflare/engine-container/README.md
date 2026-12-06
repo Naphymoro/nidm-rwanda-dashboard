@@ -64,8 +64,37 @@ python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")' | npx wran
 npx wrangler deploy
 ```
 
+**Recordings.** The same secret lets the engine transcribe interview recordings: it posts the audio (multipart, like
+OpenAI's `/v1/audio/transcriptions`) to `/__ai/v1/audio/transcriptions`, and the Worker runs Whisper large v3 turbo
+(`@cf/openai/whisper-large-v3-turbo`, base64 audio, `NDIM_AI_WHISPER_MODEL` to change) without storing the audio. Its
+Neurons (about 47 an audio minute) count in the daily cap above; on top, `NDIM_AI_DAILY_AUDIO_MINUTES` (60) caps audio a
+day and `NDIM_AI_VISITOR_RECORDINGS` (10) caps recordings per visitor a day (checked on `/engine/transcribe`). Recordings
+over `NDIM_AI_MAX_AUDIO_MB` (25) are refused. Counted in D1 (`ai_audio_usage`, `ai_audio_visitors`, migration 0003).
+The Worker passes `NDIM_AI_TOKEN` and `NDIM_AI_BASE_URL` to the container for this. Whisper is not used for recordings
+marked Kinyarwanda (it does not know the language); those need the desktop engine's Kinyarwanda model.
+
+```bash
+npx wrangler d1 migrations apply ndim-engine-data --remote   # creates ai_audio_usage and ai_audio_visitors
+npx wrangler deploy
+```
+
 Visitors can also use their own key (OpenRouter, OpenAI, Anthropic or DeepSeek) from AI settings: it stays in their
 browser, is sent with each message, and the engine uses it for that reply only. Those messages are not counted.
+
+## Access lock and real data (off by default)
+
+The public demo is open and **synthetic-only**: the container runs with `NDIM_DEPLOYMENT_MODE=cloud`, and in that mode the
+journey refuses evidence whose consent is not `synthetic` (HTTP 422) unless `NDIM_HOSTED_REAL_DATA=1`.
+
+To make an instance private, set a token: `npx wrangler secret put NDIM_ACCESS_TOKEN`. The Worker passes it to the
+container, and the engine then answers 401 on every workspace, journey, record, run, export, backup, assistant and
+validation route without `X-NDIM-Access-Token: <token>` or `Authorization: Bearer <token>`. Health, the static pages, the
+Studio's assets, the synthetic samples and `/agent/status` stay open. In the Studio, paste the token in AI settings
+(access token): the chat and the engine pages send it. Pages exports need re-running `scripts/export_engine_static.py`
+to pick up that change. Setting only `NDIM_AGENT_ACCESS_TOKEN` also locks the engine.
+
+Only after data-protection registration and a transfer basis are in place: `npx wrangler secret put NDIM_HOSTED_REAL_DATA`
+with the value `1`. Never set it on the open demo.
 
 ## Requirements
 

@@ -8,9 +8,10 @@ the arithmetic shown against the engine's own results. The research assistant re
 from functools import lru_cache
 import re
 
-from .encoding import BARRIER_BASE, BARRIER_PRESSURE, BARRIER_RELIEF, KEYWORDS, TRUST_BASE, TRUST_WEIGHTS, encode_rule_based, keyword_counts
+from .encoding import (BARRIER_BASE, BARRIER_PRESSURE, BARRIER_RELIEF, LENGTH_FLOOR, LENGTH_REF, TRUST_BASE, TRUST_WEIGHTS,
+                       analyse_text, encode_rule_based, scaled_counts)
 from .inoculation import diagnose_inoculation_rule_based
-from .modelling import compartmental_rates
+from .modelling import compartmental_path, compartmental_rates, effective_trials
 from .network_model import INTERVENTION_RATES, SPREAD_LIMIT, VARIANTS, rates as network_rates
 from .schemas import NarrativeMetadata, NarrativeRecord
 
@@ -20,7 +21,10 @@ EXAMPLE_PLACE = 'Kicukiro / Niboye'
 LABELS = {'trust_positive': 'trust words', 'trust_negative': 'distrust words', 'misinformation': 'rumour words',
           'health': 'health words', 'social': 'social words', 'local_grounding': 'local grounding',
           'affordability': 'cost words', 'fuel_access': 'fuel and repair words', 'safety': 'safety words', 'habit': 'habit words',
-          'negative_stance': 'refusal words', 'positive_stance': 'benefit words', 'emotion': 'feeling words'}
+          'negative_stance': 'refusal words', 'positive_stance': 'benefit words', 'emotion': 'feeling words',
+          'messenger': 'trusted-messenger words', 'rumour_rejected': 'rumour-rejecting words',
+          'rumour_endorsed': 'rumour-endorsing words', 'feeling_negative': 'negative feeling words',
+          'feeling_positive': 'positive feeling words', 'not_counted': 'not counted'}
 PRIORS = {'trust_a': 6.0, 'trust_b': 4.0, 'barrier_a': 4.0, 'barrier_b': 6.0}  # journey.PRIORS
 ACTIONS = {'none': (0.0, 0.0), 'demand_generation': (0.12, 0.08), 'consumer_subsidy': (0.16, 0.18), 'supply_chain': (0.13, 0.14)}
 
@@ -40,17 +44,16 @@ def example():
     """The example note encoded by the real encoder, and the counts behind its scores."""
     record = example_record()
     encoded = encode_rule_based(record, sentiment_text=None)
-    counts = keyword_counts(EXAMPLE_NOTE.lower())
-    counts['local_grounding'] += 2  # the encoder adds 1 for a country and 1 for a place
-    text = EXAMPLE_NOTE.lower()
-    found = {name: [w for w in words if re.search(rf'\b{re.escape(w)}\b', text)] for name, words in KEYWORDS.items()}
-    return {'encoded': encoded, 'counts': counts, 'found': found, 'diagnosis': diagnose_inoculation_rule_based(record, encoded)}
+    analysis = analyse_text(EXAMPLE_NOTE)  # the place does not enter the scores
+    counts = {name: round(value, 3) for name, value in scaled_counts(analysis['counts'], analysis['scale']).items()}
+    found = encoded.keyword_evidence['matches']
+    return {'encoded': encoded, 'counts': counts, 'found': found, 'words': analysis['words'], 'diagnosis': diagnose_inoculation_rule_based(record, encoded)}
 
 
 def _terms(base, weights, counts):
     parts = [f'{base}']
     for name, weight in weights.items():
-        if counts[name]:
+        if counts.get(name):
             parts.append(f'{"+" if weight > 0 else "−"} {abs(weight)} × {counts[name]} ({LABELS[name]})')
     return ' '.join(parts)
 
@@ -61,31 +64,41 @@ def encoding_section():
     trust_line = _terms(TRUST_BASE, TRUST_WEIGHTS, c)
     barrier_weights = {**BARRIER_PRESSURE, **{k: -v for k, v in BARRIER_RELIEF.items()}}
     barrier_line = _terms(BARRIER_BASE, barrier_weights, c)
-    seen = [f'{LABELS[k]}: {", ".join(v)}' for k, v in ex['found'].items() if v]
+    seen = [f'{LABELS.get(k, k)}: {", ".join(v)}' for k, v in ex['found'].items() if v]
     return {
         'id': 'guide-encoding', 'number': 1, 'stages': ['encoding'], 'title': 'From words to scores (the keyword encoder: trust and barrier)',
-        'why': 'How the trust score and the barrier score of each note are computed. NDIM cannot read meaning, so it counts words. Each accepted note is lower-cased and checked against fixed '
-               'word lists (trust words, cost words, rumour words and so on). The counts are turned into a trust score '
-               'and a barrier score, each kept between 0.05 and 0.95. A word can count in more than one list, and the note\'s '
-               'country and place each add 1 to local grounding. A trust or benefit word with "not", "no", "never" or '
-               'similar among the three words before it counts the other way ("I do not trust" is distrust). A journey\'s '
-               'topic (vaccines, AI in the classroom, just transition) adds a short list of that topic\'s words.',
+        'why': 'How the trust score and the barrier score of each note are computed. NDIM cannot read meaning, so it counts words: '
+               'the scores are indicators, not measurements. Each accepted note is lower-cased and checked against fixed '
+               'word lists (trust words, cost words, rumour words and so on), with simple word endings ("trusts", "trusted"). '
+               'Repeated sentences count once, and each count is put per ' + str(LENGTH_REF) + ' words of the note, so a long '
+               'transcript scores like the notes it was made from. The counts are turned into a trust score '
+               'and a barrier score, each kept between 0.05 and 0.95. The note\'s country and place do not change the scores. '
+               'A trust or benefit word with "not", "no", "never" or similar among the three words before it counts the '
+               'other way ("I do not trust" is distrust; "I do not distrust" is trust). In a sentence about a rumour, '
+               '"not true", "false" or "nobody believes" count as rejecting it (raising trust), and "believe the rumour" or '
+               '"believe them" count as endorsing it, not as trust. A journey\'s topic (vaccines, AI in the classroom, just '
+               'transition) adds a short list of that topic\'s words. The words matched for each note are stored with its scores.',
         'formulas': [
-            r'\text{trust} = \operatorname{clamp}\big(0.48 + 0.060\,T^{+} + 0.025\,H + 0.010\,S + 0.018\,L - 0.070\,T^{-} - 0.025\,R\big)',
-            r'\text{barrier} = \operatorname{clamp}\big(0.30 + 0.095\,A + 0.075\,F + 0.07\,S_a + 0.055\,B + 0.06\,N + 0.025\,R - 0.035\,P - 0.015\,H\big)',
+            r'n_k = \#\{\text{matches of list } k\} \times \frac{' + str(LENGTH_REF) + r'}{\max(\text{words}, ' + str(LENGTH_FLOOR) + r')}',
+            r'\text{trust} = \operatorname{clamp}\big(0.50 + 0.080\,T^{+} + 0.020\,M + 0.060\,R^{-} - 0.090\,T^{-} - 0.030\,R - 0.070\,R^{+}\big)',
+            r'\text{barrier} = \operatorname{clamp}\big(0.30 + 0.095\,A + 0.075\,F + 0.07\,S_a + 0.055\,B + 0.06\,N + 0.025\,R + 0.03\,E^{-} - 0.035\,P - 0.015\,H\big)',
             r'\operatorname{clamp}(x) = \min(0.95, \max(0.05, x))'],
-        'symbols': [['T⁺, T⁻', 'trust and distrust words'], ['H', 'health words (smoke, cough, children…)'],
-                    ['S', 'social words (neighbour, group, village…)'], ['L', 'local grounding (place words, +1 country, +1 place)'],
-                    ['R', 'rumour words (rumour, heard, claim, myth…)'], ['A', 'cost words'], ['F', 'fuel and repair words'],
+        'symbols': [['n_k', 'matches of a list per ' + str(LENGTH_REF) + ' words (repeated sentences once)'],
+                    ['T⁺, T⁻', 'trust and distrust words'], ['H', 'health words (smoke, cough, children…)'],
+                    ['M', 'messengers named (health worker, leader, technician…)'],
+                    ['R⁻, R⁺', 'sentences rejecting a rumour; endorsements of one ("believe the rumour")'],
+                    ['E⁻', 'bad feelings (fear, worried, afraid…)'],
+                    ['R', 'rumour words and hearsay (rumour, heard, claim, "people say"…) outside rejected sentences'],
+                    ['A', 'cost words'], ['F', 'fuel and repair words'],
                     ['Sₐ', 'safety words'], ['B', 'habit words'], ['N', 'refusal words'], ['P', 'benefit words']],
         'example': [
-            f'Note: “{EXAMPLE_NOTE}” (place: {EXAMPLE_PLACE}).',
+            f'Note: “{EXAMPLE_NOTE}” (place: {EXAMPLE_PLACE}; {ex["words"]} words, so each count × {LENGTH_REF}/{max(ex["words"], LENGTH_FLOOR)}).',
             'Words found: ' + '; '.join(seen) + '.',
             f'trust = {trust_line} = {r(e.trust_score)}',
             f'barrier = {barrier_line} = {r(e.adoption_barrier_score)}',
             f'The engine\'s encoder gives trust {r(e.trust_score)} and barrier {r(e.adoption_barrier_score)} for this note.'],
-        'limits': 'A keyword count, not understanding: negation is caught only within three words, and “many buyers believe '
-                  'the rumour” still counts “believe” as trust. The weights are the '
+        'limits': 'A keyword count, not understanding: negation is caught only within three words, a rumour\'s stance only '
+                  'from a few set phrases in the same or the next sentence, and sarcasm is missed. The weights are the '
                   'tool\'s conventions, not estimated from data. English only (a checked translation is read for '
                   'non-English notes). Sentiment comes from a separate classifier and does not enter these scores.',
     }
@@ -120,6 +133,8 @@ def compartmental_section():
     params = {'trust_score': r(e.trust_score), 'barrier_score': r(e.adoption_barrier_score),
               'narrative_influence': r(min(0.9, 0.2 + 0.35 * r(e.confidence))), 'intervention_strength': r(min(0.9, 0.1 + 0.2 * r(e.trust_score)))}
     rate = compartmental_rates(params)
+    settled = r(compartmental_path(3000, params)[-1]['adoption'])
+    rough = r(1 - rate['delta'] / rate['beta_t'])
     return {
         'id': 'guide-compartmental', 'number': 3, 'stages': ['compartmental'], 'title': 'The population model (compartmental S/M/T/I/R equations)',
         'why': 'The population is split into five shares that always add up to 1: S not yet reached, M holding a '
@@ -148,12 +163,18 @@ def compartmental_section():
                     f'β_m = 0.030 × (0.55 + {params["barrier_score"]}) = {r(rate["beta_m"], 4)} a day',
                     f'ι = {r(rate["iota"], 4)}, ρ = {r(rate["rho"], 4)}, γ = {r(rate["gamma"], 4)}, η = {r(rate["eta"], 4)}, '
                     f'μ = {r(rate["mu"], 4)}, w = {r(rate["waning"], 4)}, δ = 0.025 × {params["barrier_score"]} = {r(rate["delta"], 4)} a day.',
-                    'Trust raises β_t (word of mouth), barrier raises β_m (the misinformed view) and δ (stopping). In the long run '
-                    'the level is roughly 1 − δ/β_t: more trust raises it, more barrier lowers it.'],
-        'limits': 'Illustrative and uncalibrated: the rates are rules of the tool, not measured. The band around the curve '
-                  'is the 10th to 90th percentile of 50 re-runs with trust and barrier drawn from Beta distributions holding '
-                  '10 prior counts plus 12 per accepted note, so more notes give a narrower band; it leaves out doubt about '
-                  'the rules themselves (see the sensitivity analysis). A scenario, not a forecast. '
+                    'Trust raises β_t (word of mouth), barrier raises β_m (the misinformed view) and δ (stopping): more trust '
+                    'raises the long-run level, more barrier lowers it.',
+                    f'Long-run level A*, computed by running the model to steady state: {settled}. The shortcut 1 − δ/β_t gives '
+                    f'{rough}, off by {r(abs(settled - rough))}, because it ignores outreach (ι), losing interest (μ) and fading (w).',
+                    'Reachable range: with trust and barrier anywhere from 0 to 1 and the other settings at their defaults, A* '
+                    'never falls below about 0.55, because outreach (ι ≥ 0.006 a day) keeps moving people into adoption. The '
+                    'model therefore cannot represent a programme that fails or very low uptake.'],
+        'limits': 'Illustrative and uncalibrated: the rates are rules of the tool, not measured, and a "day" is a model day '
+                  '(uncalibrated), not a calendar day. The evidence band is the 10th to 90th percentile of 50 re-runs with '
+                  'trust and barrier drawn from Beta distributions whose weight grows with the number of notes and falls '
+                  'when the notes disagree; the evidence + rules band also varies β_t and δ by ×0.5 to ×2 and does not '
+                  'narrow with more notes. A scenario, not a forecast. '
                   'Until October 2026 settled adopters neither spoke nor stopped, so every scenario drifted towards full adoption.',
     }
 
@@ -220,22 +241,25 @@ def twin_section():
 def bayes_section():
     e = example()['encoded']
     trust = r(e.trust_score)
-    n = 12
-    k = round(trust * n)
-    a, b = PRIORS['trust_a'] + k, PRIORS['trust_b'] + n - k
+    n = r(effective_trials([trust]), 2)
+    k = r(trust * n, 2)
+    a, b = r(PRIORS['trust_a'] + k, 2), r(PRIORS['trust_b'] + n - k, 2)
     return {
         'id': 'guide-bayes', 'number': 7, 'stages': ['bayes'], 'title': 'The signal update (Bayesian)',
         'why': 'NDIM starts from a stated belief about trust and barriers (the prior) and moves it towards what the notes '
-               'and your field shifts say. The average score is treated as if it came from n yes/no trials, 12 per accepted '
-               'note; the more notes, the further the belief moves from the prior.',
-        'formulas': [r'\text{prior: } \text{Beta}(\alpha, \beta) \qquad n = 12 \times \text{notes} \qquad k = \operatorname{round}(\text{score} \times n)',
+               'and your field shifts say. The average score is treated as if it came from n yes/no observations, where n '
+               'depends on how much the notes agree: n = notes × m(1 − m) / s², with m the mean score and s the spread '
+               'between notes (at least 0.05; 0.25 assumed for a single note), capped at 12 per note. Notes that disagree '
+               'count for less and leave a wider interval than notes that agree.',
+        'formulas': [r'\text{prior: } \text{Beta}(\alpha, \beta) \qquad n = \min\!\Big(12N,\; \frac{N\,m(1-m)}{s^2}\Big) \qquad k = m \times n',
                      r'\text{posterior: } \text{Beta}(\alpha + k,\; \beta + n - k) \qquad \text{mean} = \frac{\alpha + k}{\alpha + \beta + n}'],
-        'symbols': [['α, β', 'prior counts: trust Beta(6, 4), mean 0.6; barrier Beta(4, 6), mean 0.4'], ['n', 'pseudo-trials'],
-                    ['k', 'pseudo-successes']],
-        'example': [f'One note with trust {trust}: n = 12, k = round({trust} × 12) = {k}.',
-                    f'posterior Beta(6 + {k}, 4 + {n - k}) = Beta({a:g}, {b:g}), mean {a:g} / {a + b:g} = {r(a / (a + b))}.'],
-        'limits': 'The 12 pseudo-trials per note are a tool convention that decides how far the prior moves; the scores are '
-                  'not real trials. An adoption curve is fitted only to an observed series you supply, never to model output.',
+        'symbols': [['α, β', 'prior counts: trust Beta(6, 4), mean 0.6; barrier Beta(4, 6), mean 0.4'], ['N', 'accepted notes'],
+                    ['m, s', 'mean and spread (SD) of the note scores'], ['n', 'effective observations'], ['k', 'effective successes']],
+        'example': [f'One note with trust {trust}: s is taken as 0.25, so n = {trust} × {r(1 - trust)} / 0.0625 = {n} and k = {trust} × {n} = {k}.',
+                    f'posterior Beta(6 + {k}, 4 + {r(n - k, 2)}) = Beta({a:g}, {b:g}), mean {a:g} / {r(a + b, 2):g} = {r(a / (a + b))}.'],
+        'limits': 'The cap of 12 per note and the spread floor are tool conventions; the scores are not real trials, and the '
+                  'interval covers note-to-note spread only, not the error of the reader (keyword list or Claude). An '
+                  'adoption curve is fitted only to an observed series you supply, never to model output.',
     }
 
 
@@ -403,14 +427,15 @@ def _step(text, tex=None):
 
 
 def _encoding_math():
-    rows = [['b_\\tau', TRUST_BASE, 'trust of a note with no matched words']]
+    rows = [['b_\\tau', TRUST_BASE, 'trust of a note with no matched words'],
+            ['L_{\\text{ref}},\\; L_{\\min}', f'{LENGTH_REF}, {LENGTH_FLOOR}', 'counts are put per L_ref words; shorter notes than L_min count as L_min']]
     rows += [[f'w^{{\\tau}}_{{\\text{{{LABELS[k]}}}}}', v, 'added to trust per word' if v > 0 else 'taken from trust per word'] for k, v in TRUST_WEIGHTS.items()]
     rows += [['b_b \\;', BARRIER_BASE, 'barrier of a note with no matched words']]
     rows += [[f'w^{{b}}_{{\\text{{{LABELS[k]}}}}}', v, 'added to barrier per word'] for k, v in BARRIER_PRESSURE.items()]
     rows += [[f'w^{{b}}_{{\\text{{{LABELS[k]}}}}}', -v, 'taken from barrier per word'] for k, v in BARRIER_RELIEF.items()]
     rows += [['\\ell,\\; u', '0.05, 0.95', 'lowest and highest score allowed']]
     return {
-        'formulas': [r'n_k(d) = \#\{\text{words of list } k \text{ in note } d\}',
+        'formulas': [r'n_k(d) = \#\{\text{words of list } k \text{ in note } d\} \cdot \frac{L_{\text{ref}}}{\max(|d|,\, L_{\min})}',
                      r'\tau(d) = \operatorname{clamp}\Big(b_\tau + \sum_k w^{\tau}_k\, n_k(d)\Big)',
                      r'b(d) = \operatorname{clamp}\Big(b_b + \sum_k w^{b}_k\, n_k(d)\Big)',
                      r'\operatorname{clamp}(x) = \min\big(u, \max(\ell, x)\big)'],
@@ -418,7 +443,7 @@ def _encoding_math():
             _step('Start from a points system: every matched word adds a fixed amount of evidence, so a score is linear in the counts.', r'\tau = b_\tau + w_1 n_1 + w_2 n_2 + \dots'),
             _step('The base is the score of a note with no matched words: the neutral starting point before any evidence.', r'n_k = 0 \;\Rightarrow\; \tau = b_\tau'),
             _step('The sign of a weight says the direction: trust words push trust up, distrust and rumour words push it down.', r'w^{\tau}_{\text{trust}} > 0, \quad w^{\tau}_{\text{distrust}} < 0'),
-            _step('Each word counts every time it occurs, so the effect of one list grows in steps of its weight.', r'\frac{\partial \tau}{\partial n_k} = w^{\tau}_k \quad (\text{inside the clamp})'),
+            _step('Each word counts every time it occurs, per L_ref words of the note (a repeated sentence once), so the effect of one list grows in steps of its weight and a merged transcript scores close to the mean of its notes.', r'\frac{\partial \tau}{\partial n_k} = w^{\tau}_k \quad (\text{inside the clamp})'),
             _step('The clamp keeps every score strictly between 0 and 1, so the models downstream always receive valid shares.', r'\ell \le \tau(d) \le u'),
             _step('Over many notes the model uses the average score, the mean of these linear sums.', r'\bar\tau = \frac{1}{N}\sum_{d=1}^{N}\tau(d)')],
         'parameters': rows}
@@ -456,7 +481,8 @@ def _population_math():
             _step('Long run, ignoring misinformation and outreach (M, I and ι small), adoption A = T + R obeys a logistic law with losses.', r'\frac{dA}{dt} \approx \beta_t (1 - A) A - \delta A = A\big[\beta_t(1-A) - \delta\big]'),
             _step('Setting the change to zero gives two resting points: nobody adopts, or a stable level.', r'A^{*} = 0 \quad\text{or}\quad A^{*} = 1 - \frac{\delta}{\beta_t}'),
             _step('Adoption survives only if word of mouth outpaces stopping: the ratio plays the role of a reproduction number.', r'R_0 = \frac{\beta_t}{\delta} > 1 \;\Longleftrightarrow\; A^{*} > 0'),
-            _step('So trust raises the level (through β_t) and barriers lower it (through δ). The engine solves the full system numerically, one day at a time (Euler steps, then rescaling to sum 1).', r'X_{t+1} = X_t + \Delta X_t, \quad \Delta t = 1 \text{ day}')],
+            _step('So trust raises the level (through β_t) and barriers lower it (through δ). This shortcut is approximate: with outreach ι ≥ 0.006 a day, A = 0 is never a resting point, and over trust and barrier from 0 to 1 (other settings at their defaults) the computed long-run level stays between about 0.55 and 1.0. The worked example reports the computed A* next to the shortcut.', r'A^{*} \in [\approx 0.55,\; 1]'),
+            _step('The engine solves the full system numerically, one model day at a time (Euler steps, then rescaling to sum 1). A model day is not calibrated to calendar time.', r'X_{t+1} = X_t + \Delta X_t, \quad \Delta t = 1 \text{ model day (uncalibrated)}')],
         'parameters': _rows(POPULATION_PARAMETERS)}
 
 
@@ -502,9 +528,10 @@ def _bayes_math():
                 _step('Bayes\' rule multiplies them; the exponents add.', r'f(p \mid k) \propto p^{\alpha+k-1}(1-p)^{\beta+n-k-1}'),
                 _step('That is again a Beta density, so the prior is conjugate: the update just adds counts.', r'p \mid k \sim \operatorname{Beta}(\alpha+k, \beta+n-k)'),
                 _step('Its mean is a weighted average of the prior mean and the observed share, with weights α + β and n.', r'\frac{\alpha+k}{\alpha+\beta+n} = \frac{\alpha+\beta}{\alpha+\beta+n}\cdot\frac{\alpha}{\alpha+\beta} + \frac{n}{\alpha+\beta+n}\cdot\frac{k}{n}'),
-                _step('NDIM treats the average score as k/n with n = 12 per note, so more notes give n more weight.', r'n = 12\,N_{\text{notes}}, \qquad k = \operatorname{round}(\bar\tau\, n)')],
+                _step('NDIM treats the average score as k/n. n matches the Beta interval to the standard error of the mean note score (s/√N), so disagreeing notes give a smaller n; it is capped at 12 per note.', r'\frac{m(1-m)}{n} = \frac{s^2}{N} \;\Rightarrow\; n = \min\!\Big(12N, \frac{N\,m(1-m)}{s^2}\Big), \qquad k = m\, n')],
             'parameters': [['\\alpha, \\beta \\;(\\text{trust})', '6, 4', 'prior counts, mean 0.6 (' + ASSUMED + ')'], ['\\alpha, \\beta \\;(\\text{barrier})', '4, 6', 'prior counts, mean 0.4'],
-                           ['pseudo-trials per note', 12, 'how far one note moves the belief (' + ASSUMED + ')']]}
+                           ['cap per note', 12, 'the most one note can move the belief (' + ASSUMED + ')'],
+                           ['s \\;(\\text{floor, one note})', '0.05, 0.25', 'smallest spread used; spread assumed for a single note (' + ASSUMED + ')']]}
 
 
 def _ranking_math():

@@ -101,6 +101,8 @@ class JourneyTests(unittest.TestCase):
         rl = self.stage('rl')['output']
         self.assertEqual(rl['top_action'], rl['ranking'][0]['action'])
         self.assertEqual(rl, self.stage('rl')['output'], 'the ranking must be deterministic')
+        self.assertEqual(rl['ranking_set_by'], 'built-in constants')
+        self.assertIn('not by the evidence', rl['method'])
         regional = self.stage('regional')['output']
         self.assertEqual({row['region'] for row in regional['rows']}, {'Kicukiro / Niboye', 'Kicukiro / Gatenga'})
         graph = self.stage('graph')['output']
@@ -114,6 +116,9 @@ class JourneyTests(unittest.TestCase):
         final = self.stage('policy', approval_statement='Export the draft for our team review.')
         self.assertIn('not recommendations', final['output']['status'])
         self.assertEqual(final['output']['evidence_grade']['grade'], 'D')
+        self.assertEqual(final['output']['evidence_grade']['distinct_sites'], 2)
+        self.assertEqual(final['output']['evidence_grade']['readiness'], 'learning_only')
+        self.assertIn('distinct place', final['output']['evidence_grade']['warning'])
         self.assertTrue(all(row['status'] == 'done' for row in final['stages'] if not row['optional']))
         self.assertIsNone(final['next_stage'])
         full = self.client.get(f'{self.base}?full=true').json()
@@ -186,8 +191,24 @@ class JourneyTests(unittest.TestCase):
             self.stage(name)
         self.stage('digital', observed_adoption=0.2, trust_shift=0, barrier_shift=0, observed_series=[0.1, 0.14, 0.2],
                    approval_statement='These are our June field numbers.')
-        fit = self.stage('bayes')['output']['adoption_fit']
-        self.assertEqual(len(fit['trajectory']['mean']), 3)
+        bayes = self.stage('bayes')['output']
+        fit = bayes['adoption_fit']
+        # A real least-squares fit now (was a curve from the first and last points that missed the data).
+        self.assertEqual(fit['status'], 'fitted')
+        self.assertEqual(len(fit['trajectory']), 3)
+        self.assertLess(fit['rmse'], 0.02)
+        self.assertIn('equally spaced', ' '.join(fit['assumptions']))
+        digital = self.stage('digital', observed_adoption=0.2, trust_shift=0, barrier_shift=0, observed_series=[0.1, 0.9, 0.1],
+                             approval_statement='These are our June field numbers.')['output']
+        self.assertAlmostEqual(digital['trajectory'][0]['adoption'], 0.2, delta=1e-3)  # the twin starts at the observation
+        self.assertEqual(digital['time_unit'], 'model days (uncalibrated)')
+        body = self.stage('bayes')
+        bayes = body['output']
+        self.assertIsNone(bayes['adoption_fit'])
+        self.assertIn('not fitted', bayes['adoption_fit_note'])
+        card = str(body['presentation']['stages']['bayes'])
+        self.assertIn('not fitted', card)
+        self.assertNotIn('was fitted', card)  # the card never claims a fit it did not make
 
     def test_blocked_record_cannot_be_accepted(self):
         body = self.client.post(f'{self.base}/evidence', json={'records': [
@@ -274,7 +295,7 @@ class JourneyTests(unittest.TestCase):
         for stage, view in shown.items():
             self.assertTrue(view['limits'], stage)
         final = body['output']['curves']['compartmental']['before'][-1]['adoption']
-        self.assertEqual(shown['compartmental']['sentences'][0], f'In the illustrative compartmental model, adoption is {round(final, 4)} at day 179.')
+        self.assertEqual(shown['compartmental']['sentences'][0], f'In the illustrative compartmental model, adoption is {round(final, 4)} at model day 179 (uncalibrated).')
         if final >= 0.9:
             self.assertIn('the model has saturated', shown['compartmental']['sentences'][1])
         curves = shown['inoculation']['sentences'][0]
@@ -309,6 +330,17 @@ class JourneyTests(unittest.TestCase):
         # The same text comes back on a plain read, so a reloaded chat shows the same card.
         self.assertEqual(self.client.get(self.base).json()['presentation'], body['presentation'])
 
+    def test_assistant_facts_for_keyword_encoding_name_each_place(self):
+        from app import agent_journey
+        self.capture()
+        self.stage('encoding')
+        body = self.client.get(f'{self.base}?full=true').json()
+        notes = agent_journey.brief(body, 'encoding')['key_facts']['per_record']
+        self.assertEqual([n['place'] for n in notes], ['Kicukiro / Niboye', 'Kicukiro / Gatenga'])
+        self.assertTrue(all(n['read_by'] == 'keyword' and 'trust' in n and 'barrier' in n for n in notes))
+        self.assertTrue(notes[0]['excerpt'].startswith('Households in Niboye'))
+        self.assertEqual(agent_journey.all_facts(body)['encoding']['facts']['per_record'], notes)
+
     def test_messenger_comparison_needs_the_inoculation_stage(self):
         self.capture()
         response = self.client.post(f'{self.base}/stages/inoculation/messenger-seeding')
@@ -316,6 +348,100 @@ class JourneyTests(unittest.TestCase):
 
     def test_unknown_journey_is_404(self):
         self.assertEqual(self.client.get(f'/engine/workspaces/{self.ws}/journeys/not-a-uuid').status_code, 404)
+
+
+def _encoded(record_id, trust, barrier, themes, mode='manual'):
+    return {'narrative_id': record_id, 'encoding_mode': mode, 'themes': themes, 'trust_score': trust,
+            'adoption_barrier_score': barrier, 'confidence': 0.6}
+
+
+def claude_stage4():
+    """A stage-4 output read partly by Claude (built by hand, no API call), with the journey it belongs to."""
+    records = [{'record_id': 'r-huye', 'admin_unit': 'Huye / Ngoma', 'text': 'Women in Ngoma trust the nurse who cooked '
+                'with the stove, but the price is far too high for most families.', 'review': {'decision': 'accept'}},
+               {'record_id': 'r-musanze', 'admin_unit': 'Musanze / Muhoza', 'text': 'Neighbours say the gas tank may explode.',
+                'review': {'decision': 'accept'}},
+               {'record_id': 'r-gasabo', 'admin_unit': 'Gasabo / Kimironko', 'text': 'Call Jean on 0788 123 456 about stoves.',
+                'review': {'decision': 'accept'}},
+               {'record_id': 'r-nyanza', 'admin_unit': 'Nyanza / Busasamana', 'text': 'Families like the stove and use it daily.',
+                'review': {'decision': 'accept'}}]
+    output = {
+        'encoded': [_encoded('r-huye', 0.8, 0.7, ['trust', 'cost'], 'ai'), _encoded('r-musanze', 0.3, 0.6, ['safety'], 'ai'),
+                    _encoded('r-gasabo', 0.5, 0.4, ['general']), _encoded('r-nyanza', 0.7, 0.2, ['use'], 'ai')],
+        'diagnoses': [{'narrative_id': 'r-huye', 'evidence_spans': {'trust': 'trust the nurse', 'barrier': 'price is far too high'}},
+                      {'narrative_id': 'r-musanze', 'evidence_spans': {'threat': 'the gas tank may explode', 'trust': None}},
+                      {'narrative_id': 'r-gasabo', 'evidence_spans': {}},
+                      {'narrative_id': 'r-nyanza', 'evidence_spans': {}}],
+        'mean': {'trust': 0.575, 'barrier': 0.475, 'confidence': 0.6}, 'themes': ['trust', 'cost'], 'sentiment': None,
+        'method': 'Claude (claude-haiku-5-5) read 3 of 4 accepted notes; the rest keep English keyword scores.',
+        'claude': {'model': 'claude-haiku-5-5', 'read': 3, 'quotes_removed': 1,
+                   'held': [{'record_id': 'r-gasabo', 'reason': 'personal-data flag'}],
+                   'comparison': [
+                       {'record_id': 'r-huye', 'keyword': {'trust': 0.45, 'barrier': 0.7}, 'claude': {'trust': 0.8, 'barrier': 0.7},
+                        'quotes_removed': []},
+                       {'record_id': 'r-musanze', 'keyword': {'trust': 0.5, 'barrier': 0.35, 'sentiment': -0.1},
+                        'claude': {'trust': 0.3, 'barrier': 0.6, 'sentiment': -0.6}, 'quotes_removed': ['messenger_quote']},
+                       {'record_id': 'r-nyanza', 'keyword': {'trust': 0.65, 'barrier': 0.25}, 'claude': {'trust': 0.7, 'barrier': 0.2},
+                        'quotes_removed': []}]}}
+    public_records = [{'record_id': r['record_id'], 'admin_unit': r['admin_unit'], 'excerpt': r['text'][:160], 'consent': 'research_use',
+                       'gate': {'pii_flags': ['phone number'] if r['record_id'] == 'r-gasabo' else []}} for r in records]
+    return output, {'records': records, 'stages': {}}, public_records
+
+
+class EncodingFactsTests(unittest.TestCase):
+    """What the assistant and the card get about stage 4, offline: places, both readers' scores, held reasons."""
+
+    def test_facts_give_each_note_its_place_excerpt_reader_and_both_scores(self):
+        from app import agent_journey
+        output, _, records = claude_stage4()
+        facts = agent_journey.facts('encoding', output, records)
+        notes = {note['place']: note for note in facts['per_record']}
+        self.assertEqual(set(notes), {'Huye / Ngoma', 'Musanze / Muhoza', 'Gasabo / Kimironko', 'Nyanza / Busasamana'})
+        huye = notes['Huye / Ngoma']
+        self.assertEqual((huye['record_id'], huye['read_by']), ('r-huye', 'claude'))
+        self.assertIn('trust the nurse', huye['excerpt'])
+        self.assertEqual((huye['claude']['trust'], huye['keyword']['trust']), (0.8, 0.45))
+        self.assertEqual(huye['claude_quotes'], {'trust': 'trust the nurse', 'barrier': 'price is far too high'})
+        musanze = notes['Musanze / Muhoza']
+        self.assertEqual((musanze['claude']['sentiment'], musanze['keyword']['sentiment']), (-0.6, -0.1))  # extra keys pass through
+        self.assertEqual(musanze['quotes_removed'], 1)
+        self.assertNotIn('trust', musanze['claude_quotes'])
+        gasabo = notes['Gasabo / Kimironko']
+        self.assertEqual((gasabo['read_by'], gasabo['not_read_by_claude_because']), ('keyword', 'personal-data flag'))
+        self.assertEqual((gasabo['trust'], gasabo['barrier']), (0.5, 0.4))
+        self.assertNotIn('excerpt', gasabo)  # a note kept from Claude for personal data stays out of the prompt too
+        self.assertIn('personal-data flag', gasabo['excerpt_withheld'])
+        self.assertEqual(facts['method'], output['method'])
+        self.assertEqual(facts['claude'], {'model': 'claude-haiku-5-5', 'read': 3, 'of': 4, 'held': 1, 'quotes_removed': 1})
+
+    def test_explanation_names_every_note_that_differs_with_its_place(self):
+        from app import journey_text
+        output, journey, _ = claude_stage4()
+        text = journey_text.claude_explanation(output, journey)
+        self.assertIn('Huye / Ngoma (trust 0.8 against 0.45, barrier 0.7 against 0.7)', text)
+        self.assertIn('Musanze / Muhoza (trust 0.3 against 0.5, barrier 0.6 against 0.35)', text)
+        self.assertNotIn('Nyanza', text)  # within 0.15 on both
+        self.assertIn('on 2 of the 3 note(s)', text)
+        self.assertIn('On the other 1 they are within 0.15', text)
+        self.assertIn('1 record(s) kept their keyword scores: Gasabo / Kimironko (personal-data flag)', text)
+
+    def test_explanation_says_when_the_readers_agree(self):
+        from app import journey_text
+        output, journey, _ = claude_stage4()
+        output['claude']['comparison'] = output['claude']['comparison'][2:]
+        text = journey_text.claude_explanation(output, journey)
+        self.assertIn('On all 1 note(s) Claude read, its trust and barrier scores are within 0.15', text)
+
+    def test_facts_stay_under_the_tool_result_cap_with_fifty_notes(self):
+        from app import agent_journey
+        output, _, _ = claude_stage4()
+        many = [{'record_id': f'00000000-0000-4000-8000-{i:012d}', 'admin_unit': f'District {i} / Sector {i}',
+                 'excerpt': 'x' * 160, 'consent': 'synthetic', 'gate': {}} for i in range(50)]
+        output['encoded'] = [_encoded(r['record_id'], 0.5, 0.5, ['trust', 'cost', 'safety'], 'ai') for r in many]
+        output['diagnoses'] = [{'evidence_spans': {'trust': 'q' * 200, 'barrier': 'q' * 200}} for _ in many]
+        output['claude']['comparison'] = [{'record_id': r['record_id'], 'keyword': {'trust': 0.1234, 'barrier': 0.5678},
+                                           'claude': {'trust': 0.9, 'barrier': 0.2}, 'quotes_removed': []} for r in many]
+        self.assertLess(len(json.dumps(agent_journey.facts('encoding', output, many), ensure_ascii=False)), 20000)
 
 
 if __name__ == '__main__':

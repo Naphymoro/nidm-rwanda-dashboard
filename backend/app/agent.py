@@ -10,14 +10,20 @@ import re
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal
 from uuid import uuid4
 
+import anthropic
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Query
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from .security import lock_active
+from . import claude_encoder
+from . import encoding
+from . import sentiment as sentiment_reader
 from . import agent_checks
 from . import agent_journey as journey_chat
 from . import agent_learning as learning
@@ -27,6 +33,9 @@ from . import journey as engine_journey
 from . import engine_store as store
 from .engine_harness import ExperimentRequest, build_plan, harness, public
 from .engine_lessons import LESSONS
+from .encoding import encode_rule_based
+from .inoculation import diagnose_inoculation_rule_based
+from .schemas import EncodingMode, NarrativeMetadata, NarrativeRecord
 from .storage import app_paths
 from .workspaces import get_workspace
 
@@ -34,7 +43,7 @@ log = logging.getLogger(__name__)
 router = APIRouter(prefix='/agent', tags=['agent'])
 
 PROVIDERS = {
-    'anthropic': {'protocol': 'anthropic', 'env': 'ANTHROPIC_API_KEY', 'base_url': 'https://api.anthropic.com/v1', 'model': 'claude-opus-5-5'},
+    'anthropic': {'protocol': 'anthropic', 'env': 'ANTHROPIC_API_KEY', 'base_url': 'https://api.anthropic.com/v1', 'model': 'claude-haiku-5-5'},
     'openai': {'protocol': 'openai', 'env': 'OPENAI_API_KEY', 'base_url': 'https://api.openai.com/v1', 'model': 'gpt-4o'},
     'openrouter': {'protocol': 'openai', 'env': 'OPENROUTER_API_KEY', 'base_url': 'https://openrouter.ai/api/v1', 'model': 'openai/gpt-4o'},
     'mistral': {'protocol': 'openai', 'env': 'MISTRAL_API_KEY', 'base_url': 'https://api.mistral.ai/v1', 'model': 'mistral-large-latest'},
@@ -185,6 +194,170 @@ def _message(role, content='', **extra):
     return {'id': uuid4().hex, 'role': role, 'content': content, 'at': store.now(), **extra}
 
 
+# ---------------------------------------------------------------- encoding skill (read-only)
+# What each score means, from the constants the keyword reader really uses (encoding.py, inoculation.py), so the
+# assistant explains the codebook instead of guessing it.
+ENCODING_CODEBOOK = {
+    'trust': f'0.05-0.95. How far the note expresses trust in the change or its messengers. Starts at {encoding.TRUST_BASE}; '
+             'trust words (+0.080 each), named messengers (+0.020) and a rumour the note rejects (+0.060) raise it; distrust '
+             'words (-0.090), rumour words (-0.030) and a rumour the note endorses (-0.070) lower it. Counts are per '
+             f'{encoding.LENGTH_REF} words, so a long note is not stronger evidence just because it is long.',
+    'barrier': f'0.05-0.95. How much the note describes obstacles to adoption. Starts at {encoding.BARRIER_BASE}; cost '
+               '(+0.095 each), fuel access (+0.075), safety fears (+0.070), habit (+0.055), refusal (+0.060), rumours '
+               '(+0.025) and bad feelings (+0.030) raise it; stated benefits (-0.035) and health gains (-0.015) lower it.',
+    'sentiment': '-1 to 1 (label negative / neutral / positive, neutral within ±0.1). Keyword method: (benefit + good '
+                 f'feelings - refusal - bad feelings) / {encoding.SENTIMENT_DIVISOR}, kept within ±0.8; the AfriSenti classifier '
+                 '(when installed) gives P(positive) - P(negative) and reads Kinyarwanda. Evaluative words only, not trust words.',
+    'misinformation_risk': '0-1. The rule-based inoculation diagnosis: how much the note carries a rumour or false claim '
+                           'that could spread; a rumour the note endorses or spreads raises it, one it rejects lowers it.',
+    'rumour_stance': 'Per note, the strongest stance found, in this order: endorsed (the speaker believes it), spreading '
+                     '(someone says or shares it), contested (said and rejected in the same sentence), reported (mentioned), '
+                     'rejected (called false), none (no rumour found).',
+    'confidence': '0.05-0.95. How much the keyword reader found to go on: more distinct matched signals, a longer note and '
+                  'more themes raise it. It is not a probability that the scores are right.',
+    'negation': 'A word with "not", "no", "never"... among the three words before it counts the other way ("not trust" is '
+                'distrust) or not at all ("no danger").',
+    'limits': 'Keyword counts on English text (or a checked English translation): interpretations, not measurements. '
+              'Sarcasm, local idiom and Kinyarwanda without a translation are not read. A researcher should check the matched '
+              'words against the original note.',
+}
+ENCODING_MAX_NOTES = 40
+ENCODING_MAX_CLAUDE = 6
+
+
+def _split_notes(text):
+    """Chat evidence as notes: blank-line paragraphs; one paragraph of several long lines splits by line."""
+    text = (text or '').strip()
+    if not text:
+        return []
+    parts = [p.strip() for p in re.split(r'\n\s*\n', text) if p.strip()]
+    if len(parts) == 1:
+        lines = [line.strip(' \t-*•') for line in text.splitlines() if line.strip(' \t-*•')]
+        if len(lines) > 1 and all(len(line) >= 40 for line in lines):
+            parts = lines
+    return parts
+
+
+def _encoding_notes(thread, source):
+    """[(note dict)] from the journey's records or the chat's attached evidence. Nothing is saved."""
+    notes = []
+    if source in ('auto', 'journey') and thread.get('journey_id'):
+        try:
+            records = engine_journey.load(thread['workspace_id'], thread['journey_id'])['records']
+        except HTTPException:
+            records = []
+        for record in records:
+            if (record.get('review') or {}).get('decision') == 'reject':
+                continue
+            notes.append({'id': record['record_id'], 'text': record['text'], 'translation_en': record.get('translation_en'),
+                          'language': record.get('language') or 'en', 'consent': record.get('consent'),
+                          'place': record.get('admin_unit'), 'gate': record.get('gate') or {},
+                          'review': (record.get('review') or {}).get('decision') or 'pending', 'from': 'journey'})
+        if notes or source == 'journey':
+            return notes, 'journey records'
+    evidence = thread.get('evidence') or {}
+    for i, text in enumerate(_split_notes(evidence.get('text'))):
+        notes.append({'id': f'note-{i + 1}', 'text': text, 'translation_en': None, 'language': 'auto',
+                      'consent': evidence.get('consent') or 'unconfirmed', 'place': None, 'gate': None, 'review': None, 'from': 'chat'})
+    return notes, f'chat evidence "{evidence.get("name") or "attached"}"'
+
+
+def _note_gate(note, seen):
+    """The journey's privacy and injection scan (the same one that decides what may go to Claude)."""
+    if note['gate']:
+        return note['gate']
+    item = SimpleNamespace(text=note['text'], translation_en=note['translation_en'], consent=note['consent'],
+                           language='en' if note['language'] == 'auto' else note['language'])
+    gate = engine_journey.scan(item, seen)
+    seen.add(' '.join(note['text'].lower().split()))
+    return gate
+
+
+def encode_evidence(thread, args):
+    """The encoding skill: per-note keyword scores with their matched words, sentiment by every available method, and
+    optionally Claude's scores beside them. Read-only: nothing is written to the journey, the thread or a run."""
+    source = args.get('source') if args.get('source') in ('auto', 'journey', 'chat') else 'auto'
+    topic = args.get('topic') if args.get('topic') in encoding.TOPICS else None
+    notes, label = _encoding_notes(thread, source)
+    if not notes:
+        return {'error': 'No evidence to encode. Attach evidence to the chat (the + button) or add records to the journey.'}, {}
+    if topic is None and thread.get('journey_id'):
+        try:
+            topic = engine_journey.load(thread['workspace_id'], thread['journey_id']).get('topic')
+        except HTTPException:
+            pass
+    topic = topic or 'clean_cooking'
+    truncated = len(notes) > ENCODING_MAX_NOTES
+    notes = notes[:ENCODING_MAX_NOTES]
+    want_claude = bool(args.get('include_claude'))
+    claude_state = claude_encoder.status() if want_claude else {'available': False, 'reason': 'not requested (keyword-only by default)'}
+    rows, seen, sent = [], set(), 0
+    for note in notes:
+        language = note['language']
+        sentiment = sentiment_reader.analyse_sentiment(note['text'], language if language in ('en', 'rw') else 'auto')
+        if language == 'auto':
+            language = sentiment['language']
+        record = NarrativeRecord(narrative_id=note['id'], text=note['translation_en'] or note['text'],
+                                 metadata=NarrativeMetadata(source_type='field_note', language=language,
+                                                            provenance={'consent': note['consent']}))
+        encoded = encode_rule_based(record, EncodingMode.manual, 'encoding skill: keyword reader (read-only)',
+                                    sentiment_text=note['text'], topic=topic)
+        diagnosis = diagnose_inoculation_rule_based(record, encoded)
+        evidence = encoded.keyword_evidence or {}
+        unread = language != 'en' and not note['translation_en']
+        row = {'note': note['id'], 'place': note['place'], 'review': note['review'], 'language': language,
+               'excerpt': note['text'][:160] + ('…' if len(note['text']) > 160 else ''),
+               'trust': encoded.trust_score, 'barrier': encoded.adoption_barrier_score,
+               'sentiment': {k: sentiment[k] for k in ('label', 'score', 'method', 'confidence', 'evidence', 'agreement', 'note')},
+               'misinformation_risk': round(diagnosis.misinformation_risk_score, 3), 'threat_type': diagnosis.threat_type,
+               'rumour_stance': evidence.get('rumour_stance', 'none'),
+               'rumours': evidence.get('rumours', [])[:4], 'matched': evidence.get('matches', {}), 'negated': evidence.get('negated', []),
+               'themes': list(encoded.themes), 'confidence': encoded.confidence,
+               'read_from': 'checked English translation' if note['translation_en'] else 'original text',
+               **({'warning': 'not English and no checked translation: the keyword reader cannot read it; trust, barrier and '
+                              'risk here are the empty-note defaults, not findings'} if unread else {})}
+        if want_claude:
+            gate = _note_gate(note, seen)
+            reason = (claude_state.get('reason') if not claude_state['available']
+                      else claude_encoder.why_not_sent({'consent': note['consent']}, gate)
+                      or (f'limit of {ENCODING_MAX_CLAUDE} notes per request reached' if sent >= ENCODING_MAX_CLAUDE else None))
+            if reason:
+                row['claude'] = {'sent': False, 'reason': reason}
+            else:
+                sent += 1
+                try:
+                    c_enc, c_diag, removed = claude_encoder.read_one(record.model_copy(update={'text': note['text']}), topic=topic)
+                    row['claude'] = {'sent': True, 'trust': round(c_enc.trust_score, 3), 'barrier': round(c_enc.adoption_barrier_score, 3),
+                                     'sentiment': round(c_enc.sentiment, 3), 'misinformation_risk': round(c_diag.misinformation_risk_score, 3),
+                                     'confidence': round(c_enc.confidence, 3), 'quotes_removed': removed,
+                                     'evidence': {k: v for k, v in (c_diag.evidence_spans or {}).items() if v and k != 'uncertainty'}}
+                    both = sentiment_reader.analyse_sentiment(note['text'], language, claude_score=c_enc.sentiment)
+                    row['sentiment']['agreement'] = both['agreement']
+                except claude_encoder.ClaudeUnavailable as err:
+                    row['claude'] = {'sent': False, 'reason': f'Claude could not read it: {err}'}
+        rows.append(row)
+    labels = [row['sentiment']['label'] for row in rows]
+    reader_state = sentiment_reader.status()
+    summary = {'notes': len(rows), 'source': label, 'topic': topic,
+               'mean': {k: round(sum(row[k] for row in rows) / len(rows), 3) for k in ('trust', 'barrier', 'misinformation_risk', 'confidence')},
+               'sentiment_counts': {name: labels.count(name) for name in ('positive', 'neutral', 'negative')},
+               'sentiment_method': reader_state['method'],
+               'rumour_stances': {s: n for s in ('endorsed', 'spreading', 'contested', 'reported', 'rejected', 'none')
+                                  if (n := sum(row['rumour_stance'] == s for row in rows))},
+               'claude': ({'requested': True, 'available': claude_state['available'], 'reason': claude_state.get('reason'), 'sent': sent}
+                          if want_claude else {'requested': False}),
+               **({'truncated': f'only the first {ENCODING_MAX_NOTES} notes were encoded'} if truncated else {})}
+    result = {'summary': summary, 'notes': rows, 'codebook': ENCODING_CODEBOOK, 'saved': False,
+              'result_status': 'illustrative keyword reading: interpretations, not measurements; nothing was saved',
+              'next': 'Show the researcher the table (it is drawn in the chat). Explain one or two notes with their matched words '
+                      'and the codebook meaning; point out notes with warnings or methods that disagree.'}
+    meta_rows = [{k: row.get(k) for k in ('note', 'place', 'excerpt', 'trust', 'barrier', 'misinformation_risk', 'rumour_stance', 'rumours',
+                                           'matched', 'negated', 'confidence', 'warning', 'language')}
+                 | {'sentiment': {k: row['sentiment'].get(k) for k in ('label', 'score', 'method', 'evidence', 'agreement')}}
+                 | ({'claude': row['claude']} if 'claude' in row else {}) for row in rows]
+    return result, {'encoding': {'summary': summary, 'rows': meta_rows}}
+
+
 # ---------------------------------------------------------------- tools
 TOOLS = [
     {'name': 'plan_experiment',
@@ -214,6 +387,12 @@ TOOLS = [
     {'name': 'read_library',
      'description': 'Read one library section (How NDIM works, field manual or curriculum) by id from search_library.',
      'parameters': {'type': 'object', 'properties': {'section_id': {'type': 'string'}}, 'required': ['section_id']}},
+    {'name': 'encode_evidence',
+     'description': 'The encoding skill: read the evidence of this chat (its journey\'s records when it has a journey, else the attached evidence split into notes) with NDIM\'s keyword reader and return, per note, trust, barrier, sentiment (keyword, plus the AfriSenti classifier when installed), misinformation risk and rumour stance, with the matched words, negations and rumour sentences behind each score, a confidence, and a codebook saying what each score means. Read-only: nothing is saved to the journey or a run. Use it for "encode", "code", "score" or "sentiment" questions about the notes.',
+     'parameters': {'type': 'object', 'properties': {
+         'source': {'type': 'string', 'enum': ['auto', 'journey', 'chat'], 'description': 'auto (default): the journey\'s records if there are any, else the chat evidence.'},
+         'topic': {'type': 'string', 'enum': list(encoding.TOPICS), 'description': 'Word lists to use; default the journey\'s topic or clean_cooking.'},
+         'include_claude': {'type': 'boolean', 'description': 'Also ask Claude to score the notes, side by side. Only when the researcher asks for it; notes without research_use/synthetic consent or with personal-data, sensitive or instruction-like flags are never sent.'}}}},
     {'name': 'list_lessons',
      'description': 'List the guided labs (id, title, skill, question) the researcher can take.',
      'parameters': {'type': 'object', 'properties': {}}},
@@ -221,12 +400,13 @@ TOOLS = [
 TOOLS += journey_chat.TOOLS
 LABELS = {**journey_chat.LABELS, 'plan_experiment': 'Planning an experiment', 'get_run': 'Reading experiment results', 'compare_runs': 'Comparing experiments',
           'list_runs': 'Listing experiments', 'search_library': 'Searching the library', 'read_library': 'Reading the library',
-          'list_lessons': 'Listing guided labs'}
+          'list_lessons': 'Listing guided labs', 'encode_evidence': 'Encoding the notes'}
 EXPERTISE_STYLE = {
     'guided': 'guided (plain language). Define every symbol and term the first time, one idea per short paragraph, everyday words; keep the formula but explain each part.',
     'researcher': 'researcher (methods). Give the formulas and assumptions directly, name the stage and parameters, keep definitions short.',
     'expert': 'expert (full audit). Give every formula, constant, default and clamp, the stage where it applies and its limits; skip basic definitions.',
 }
+SKILL_CHOICES = ('evidence', 'scenario', 'sensitivity', 'encoding')  # encoding: the encode_evidence tool, not an experiment
 SETTING_KEYS = ('model', 'profile', 'horizon_days', 'intervention_strength', 'initial_adoption', 'narrative_influence', 'expertise', 'language')
 
 
@@ -323,6 +503,8 @@ def run_tool(name, args, thread, settings):
                 return {'error': 'Unknown section id. Use search_library first.'}, {}
             return {'id': section['id'], 'source': section['source_label'], 'title': section['title'], 'text': section['text'], 'truncated': section['truncated']}, \
                 {'library': [{'id': section['id'], 'title': section['title'], 'source': section['source_label']}]}
+        if name == 'encode_evidence':
+            return encode_evidence(thread, args)
         if name == 'list_lessons':
             return {'lessons': [{k: lesson[k] for k in ('id', 'number', 'title', 'skill', 'question', 'level')} for lesson in LESSONS]}, {}
         if name in journey_chat.LABELS:
@@ -354,6 +536,7 @@ def system_prompt(thread, settings):
         '- Everything is illustrative and uncalibrated: heuristic keyword scores, not measurements; scenarios, not forecasts. Say "in this illustrative model" and never conclude that an intervention will, can or does change real adoption; no causal or prevalence claims. Report adoption as proportions (0.876) or percentage points, never as a percent change. Numerical checks prove finite, bounded numbers, nothing more.',
         '- End a result explanation with one or two useful next steps (a sensitivity sweep, a different strength, checking the signals against the original words, or adding a review note with the Review button).',
         '- Never set or suggest consent above what the researcher said. Never write or imply a researcher review; reviewing is theirs (the Review button). The encoder reads English only.',
+        '- To encode the notes (per-note trust, barrier, sentiment, misinformation risk, rumour stance, with the words behind each score) or to analyse sentiment, call encode_evidence: it is read-only and runs no experiment. Quote its scores and matched words; never invent them.',
         '- For methods, governance, exercises or model explanations, search the library (field manual and curriculum) and cite the section titles you used.',
         '- If the researcher has not attached evidence and wants an experiment, ask them to add it (the + button: upload, paste, or the sample field notes).',
         '',
@@ -368,6 +551,11 @@ def system_prompt(thread, settings):
         f'Researcher settings (defaults for plans): {json.dumps({k: settings.get(k) for k in SETTING_KEYS if k in settings})}.',
         *([f'The researcher picked the {settings["preferred_skill"]} workflow in the composer; use it for the next plan unless they say otherwise.']
           if settings.get('preferred_skill') in ('evidence', 'scenario', 'sensitivity') else []),
+        *(['The researcher picked the Encoding & sentiment skill in the composer: answer with encode_evidence (not plan_experiment) '
+           'unless they say otherwise. Explain the per-note scores with their matched words and the codebook, say which sentiment '
+           'method was used and whether methods agree, and that these are keyword interpretations, not measurements. Set '
+           'include_claude only when the researcher asks for Claude\'s reading.']
+          if settings.get('preferred_skill') == 'encoding' else []),
     ]
     if evidence:
         text = evidence['text']
@@ -421,14 +609,27 @@ def _openai_messages(system, messages):
     return out
 
 
+REASONING_BLOCKS = ('thinking', 'redacted_thinking')
+
+
 def _anthropic_messages(messages):
+    # Reasoning blocks are signed against the request they came from, system prompt included, and that prompt carries
+    # live state (journey, library recall) that changes between turns. So only the current turn's reasoning, after
+    # the latest user message, is replayed (Claude needs it between tool steps); earlier turns keep text and tool_use.
+    current = max((i for i, m in enumerate(messages) if m['role'] == 'user'), default=0)
     out = []
-    for m in messages:
+    for i, m in enumerate(messages):
         if m['role'] == 'user':
             blocks, role = [{'type': 'text', 'text': m['content']}], 'user'
         elif m['role'] == 'assistant':
-            blocks = ([{'type': 'text', 'text': m['content']}] if m['content'] else []) + \
-                     [{'type': 'tool_use', 'id': c['id'], 'name': c['name'], 'input': c['arguments']} for c in m.get('tool_calls') or []]
+            # A Claude reply of this turn is replayed exactly as Claude sent it (reasoning blocks included); earlier
+            # Claude replies lose their reasoning; others are rebuilt.
+            blocks = list(m['blocks']) if m.get('blocks') else []
+            if i < current:
+                blocks = [b for b in blocks if b.get('type') not in REASONING_BLOCKS]
+            if not blocks:
+                blocks = ([{'type': 'text', 'text': m['content']}] if m['content'] else []) + \
+                    [{'type': 'tool_use', 'id': c['id'], 'name': c['name'], 'input': c['arguments']} for c in m.get('tool_calls') or []]
             role = 'assistant'
             if not blocks:
                 continue
@@ -494,30 +695,48 @@ def stream_openai(cfg, system, messages):
     return text, [_parsed_call(c) for _, c in sorted(calls.items())]
 
 
+def _anthropic_client(cfg):
+    # The official SDK; its base URL has no /v1 (NDIM's provider table and saved settings may carry one).
+    base = re.sub(r'/v1/?$', '', cfg['base_url'] or 'https://api.anthropic.com')
+    return anthropic.Anthropic(api_key=cfg['api_key'] or None, base_url=base, max_retries=2,
+                               timeout=anthropic.Timeout(180.0, connect=15.0))
+
+
+ANTHROPIC_HINTS = {401: 'The API key was rejected.', 403: 'The API key is not allowed to use this model.',
+                   404: 'The model was not found.', 429: 'The rate limit or spending limit was reached.'}
+
+
 def stream_anthropic(cfg, system, messages):
-    headers = {'Content-Type': 'application/json', 'x-api-key': cfg['api_key'] or '', 'anthropic-version': '2023-06-01'}
-    # No temperature: current Claude models reject sampling parameters (400).
-    body = {'model': cfg['model'], 'max_tokens': 4096, 'stream': True, 'system': system, 'messages': _anthropic_messages(messages),
-            'tools': [{'name': t['name'], 'description': t['description'], 'input_schema': t['parameters']} for t in TOOLS]}
-    text, blocks = '', {}
-    with httpx.Client(timeout=httpx.Timeout(120, connect=15)) as client:
-        with client.stream('POST', cfg['base_url'] + '/messages', headers=headers, json=body) as response:
-            _raise_for(response, cfg['provider'])
-            for event in _sse_lines(response):
-                kind = event.get('type')
-                if kind == 'content_block_start' and event['content_block']['type'] == 'tool_use':
-                    block = event['content_block']
-                    blocks[event['index']] = {'id': block['id'], 'name': block['name'], 'arguments': ''}
-                elif kind == 'content_block_delta':
-                    delta = event['delta']
-                    if delta.get('type') == 'text_delta':
-                        text += delta['text']
-                        yield delta['text']
-                    elif delta.get('type') == 'input_json_delta' and event['index'] in blocks:
-                        blocks[event['index']]['arguments'] += delta.get('partial_json', '')
-                elif kind == 'error':
-                    raise RuntimeError(f'{cfg["provider"]} error: {event.get("error", {}).get("message", "stream error")}')
-    return text, [_parsed_call(c) for _, c in sorted(blocks.items())]
+    """One Claude turn, streamed. Returns (text, tool calls, the reply's content blocks): the blocks, reasoning
+    included, are sent back unchanged on the next request, which current Claude models need between tool steps."""
+    tools = [{'name': t['name'], 'description': t['description'], 'input_schema': t['parameters']} for t in TOOLS]
+    text = ''
+    try:
+        # No temperature: current Claude models reject sampling parameters. Thinking is adaptive (the default) and
+        # counts toward max_tokens, so leave room. Medium effort suits multistep tool use.
+        with _anthropic_client(cfg).messages.stream(
+                model=cfg['model'], max_tokens=16000, system=system, messages=_anthropic_messages(messages),
+                tools=tools, output_config={'effort': 'medium'}) as stream:
+            for event in stream:
+                if event.type == 'text':
+                    text += event.text
+                    yield event.text
+            final = stream.get_final_message()
+    except anthropic.APIStatusError as err:
+        log.warning('Agent provider anthropic returned %s: %s', err.status_code, str(err)[:400])
+        raise RuntimeError(f'{cfg["provider"]} error {err.status_code}: '
+                           + ANTHROPIC_HINTS.get(err.status_code, 'The provider returned an error.'))
+    except anthropic.APIConnectionError as err:
+        raise RuntimeError(f'Could not reach {cfg["provider"]}: {type(err).__name__}.')
+    if final.stop_reason == 'refusal':
+        raise RuntimeError('Claude declined to answer this request. Rephrase it, or ask about the method rather than '
+                           'the specific content.')
+    calls = [{'id': b.id, 'name': b.name, 'arguments': b.input if isinstance(b.input, dict) else {}}
+             for b in final.content if b.type == 'tool_use']
+    if final.stop_reason == 'max_tokens' and calls:
+        raise RuntimeError('The answer was cut off in the middle of a tool call. Ask again, perhaps in smaller steps.')
+    blocks = [block.model_dump(mode='json', exclude_none=True) for block in final.content]
+    return text, calls, blocks
 
 
 def _parsed_call(call):
@@ -573,7 +792,7 @@ def _event(data):
 
 
 def _clean_settings(raw):
-    clean = {'preferred_skill': raw.get('preferred_skill')} if raw.get('preferred_skill') in ('evidence', 'scenario', 'sensitivity') else {}
+    clean = {'preferred_skill': raw.get('preferred_skill')} if raw.get('preferred_skill') in SKILL_CHOICES else {}
     for key in SETTING_KEYS:
         value = raw.get(key)
         if isinstance(value, (int, float, str)) and not isinstance(value, bool):
@@ -586,7 +805,7 @@ def status():
     cfg = resolve()
     return JSONResponse({'available': cfg['available'], 'provider': cfg.get('provider'), 'model': cfg.get('model'),
                          'model_label': model_label(cfg.get('model'))[0],
-                         'reason': cfg.get('reason'), 'configurable': local_mode(), 'token_required': bool(os.getenv('NDIM_AGENT_ACCESS_TOKEN')),
+                         'reason': cfg.get('reason'), 'configurable': local_mode(), 'token_required': bool(os.getenv('NDIM_AGENT_ACCESS_TOKEN')) or lock_active(),
                          'providers': sorted(PROVIDERS),
                          'personal': [{'provider': name, 'model': PROVIDERS[name]['model']} for name in PERSONAL],
                          'learning': local_mode()},
@@ -671,7 +890,9 @@ def get_thread(workspace: str, thread_id: str, x_ndim_agent_token: str | None = 
     _authorize(x_ndim_agent_token)
     thread = load_thread(workspace, thread_id)
     # Hidden notes (e.g. "run finished") stay private but mark where the assistant started a new reply.
-    visible = [{'id': m['id'], 'role': 'note', 'at': m['at']} if m.get('hidden') else m for m in thread['messages']]
+    # Claude's raw content blocks (opaque reasoning signatures) are for the next request only, not for the page.
+    visible = [{'id': m['id'], 'role': 'note', 'at': m['at']} if m.get('hidden') else
+               {k: v for k, v in m.items() if k != 'blocks'} for m in thread['messages']]
     return JSONResponse(thread | {'messages': visible}, headers={'Cache-Control': 'no-store'})
 
 
@@ -691,6 +912,7 @@ class JourneyStart(BaseModel):
     country: str = Field(default='Rwanda', min_length=2, max_length=80)
     topic: Literal['clean_cooking', 'vaccines', 'ai_education', 'just_transition'] = Field(
         default='clean_cooking', description='Chooses the word lists added to the keyword encoder (encoding.TOPIC_KEYWORDS).')
+    encoder: Literal['keyword', 'claude'] = 'keyword'
 
 
 class JourneyStage(BaseModel):
@@ -721,6 +943,26 @@ def _journey_of(thread):
     return thread['journey_id']
 
 
+class EncodeRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    evidence: Evidence | None = None
+
+
+@router.post('/workspaces/{workspace}/threads/{thread_id}/encoding')
+def encoding_skill(workspace: str, thread_id: str, payload: EncodeRequest, x_ndim_agent_token: str | None = Header(default=None)):
+    """The Encoding & sentiment skill without an AI model: the same read-only keyword reading the assistant's
+    encode_evidence tool gives, for the chat's journey records or the evidence sent. Never sends anything to Claude and
+    saves nothing (the chat is not created or changed)."""
+    _authorize(x_ndim_agent_token)
+    thread = load_thread(workspace, thread_id, create=True)
+    if payload.evidence:
+        thread['evidence'] = payload.evidence.model_dump()
+    result, meta = encode_evidence(thread, {'source': 'auto'})
+    if 'error' in result:
+        raise HTTPException(422, result['error'])
+    return {**result, 'rows': meta['encoding']['rows']}
+
+
 @router.post('/workspaces/{workspace}/threads/{thread_id}/journey')
 def journey_start(workspace: str, thread_id: str, payload: JourneyStart, x_ndim_agent_token: str | None = Header(default=None)):
     """Confirm question. Also starts a journey in a new chat from the Start a journey button, which needs no AI model."""
@@ -729,7 +971,7 @@ def journey_start(workspace: str, thread_id: str, payload: JourneyStart, x_ndim_
     with _busy_lock:
         if (workspace, thread_id) in _busy:
             raise HTTPException(409, 'The assistant is answering in this chat. Wait for it to finish.')
-    body = journey_chat.start(thread, payload.question, payload.country, payload.topic)
+    body = journey_chat.start(thread, payload.question, payload.country, payload.topic, payload.encoder)
     thread['title'] = thread.get('title') or payload.question[:80]
     save_thread(thread)
     return body
@@ -956,18 +1198,25 @@ def chat(payload: ChatRequest, x_ndim_agent_token: str | None = Header(default=N
     def turn():
         try:
             yield _event({'type': 'start', 'thread_id': thread['thread_id'], 'provider': cfg['provider'], 'model': cfg['model']})
-            for _ in range(MAX_STEPS):
-                system = system_prompt(thread, settings)
-                text, calls = yield from _relay(provider_stream(cfg, system, _history(thread)))
+            # Claude: one system prompt for the whole turn. Its reasoning blocks are bound to the system prompt they
+            # were made under and are replayed between tool steps, while tools change the state the prompt describes
+            # (the API answers 400 otherwise). Other providers keep seeing the live state at every step.
+            system = system_prompt(thread, settings)
+            for step in range(MAX_STEPS):
+                if step and cfg['protocol'] != 'anthropic':
+                    system = system_prompt(thread, settings)
+                text, calls, blocks = _turn((yield from _relay(provider_stream(cfg, system, _history(thread)))))
                 if not text.strip() and not calls:
                     # Reasoning models sometimes spend the whole reply thinking and return nothing; ask once more.
-                    text, calls = yield from _relay(provider_stream(cfg, system, _history(thread)))
+                    text, calls, blocks = _turn((yield from _relay(provider_stream(cfg, system, _history(thread)))))
                 if not text.strip() and not calls:
-                    text = EMPTY_REPLY
+                    text, blocks = EMPTY_REPLY, None
                     yield _event({'type': 'text', 'delta': text})
-                reply = _message('assistant', text, tool_calls=calls or None)
+                reply = _message('assistant', text, tool_calls=calls or None, blocks=blocks or None)
                 if not calls and text:
                     sources = [system, *(m['content'] for m in thread['messages'] if m['role'] in ('tool', 'user'))]
+                    if cfg['protocol'] == 'anthropic':  # the turn's prompt may predate this turn's tools: add the state now
+                        sources.append(system_prompt(thread, settings))
                     if thread.get('journey_id'):  # every stage's numbers, not only the latest one in the prompt
                         try:
                             sources.append(json.dumps(journey_chat.all_facts(engine_journey.get(thread['workspace_id'], thread['journey_id'], full=True))))
@@ -1003,6 +1252,11 @@ def chat(payload: ChatRequest, x_ndim_agent_token: str | None = Header(default=N
                 _busy.discard(key)
 
     return StreamingResponse(turn(), media_type='text/event-stream', headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
+
+
+def _turn(result):
+    """(text, calls) from OpenAI-style providers, (text, calls, content blocks) from Claude."""
+    return (*result, None) if len(result) == 2 else tuple(result)
 
 
 def _relay(stream):

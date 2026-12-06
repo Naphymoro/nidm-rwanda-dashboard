@@ -51,7 +51,7 @@ class MathGuideTests(unittest.TestCase):
             for key, value in ours.items():
                 self.assertAlmostEqual(value, engine[key], places=12, msg=key)
         values = {row[0]: row[1] for row in self.by_id['guide-encoding']['parameters']}
-        self.assertEqual(values['b_\\tau'], 0.48)
+        self.assertEqual(values['b_\\tau'], 0.5)  # neutral: a note with no matched words
 
     def test_encoding_arithmetic_is_the_encoders(self):
         encoded = math_guide.example()['encoded']
@@ -61,7 +61,9 @@ class MathGuideTests(unittest.TestCase):
         self.assertAlmostEqual(trust, encoded.trust_score, places=3)
         self.assertAlmostEqual(barrier, encoded.adoption_barrier_score, places=3)
         self.assertEqual((stated_trust, stated_barrier), (round(encoded.trust_score, 3), round(encoded.adoption_barrier_score, 3)))
-        self.assertIn('trust words: trust, showed, health worker', ' '.join(self.by_id['guide-encoding']['example']))
+        example = ' '.join(self.by_id['guide-encoding']['example'])
+        self.assertIn('trust words: trust, showed', example)
+        self.assertIn('trusted-messenger words: health worker', example)
 
     def test_compartmental_rates_are_the_models(self):
         rate = compartmental_rates({'trust_score': 0.6, 'barrier_score': 0.35, 'narrative_influence': 0.38, 'intervention_strength': 0.15})
@@ -80,8 +82,10 @@ class MathGuideTests(unittest.TestCase):
 
     def test_ranking_and_bayes_examples_add_up(self):
         trust = round(math_guide.example()['encoded'].trust_score, 3)
-        k = round(trust * 12)
-        self.assertIn(f'Beta({6 + k:g}, {4 + 12 - k:g})', ' '.join(self.by_id['guide-bayes']['example']))
+        # One note: spread assumed 0.25, so n = m(1 - m) / 0.0625 effective observations (was a fixed 12 per note).
+        n = round(trust * (1 - trust) / 0.0625, 2)
+        k = round(trust * n, 2)
+        self.assertIn(f'Beta({round(6 + k, 2):g}, {round(4 + n - k, 2):g})', ' '.join(self.by_id['guide-bayes']['example']))
         self.assertIn('Top: demand generation', ' '.join(self.by_id['guide-ranking']['example']))  # largest lift - cost (0.04)
 
     def test_assistant_can_find_the_guide(self):

@@ -15,7 +15,7 @@ datas = [
     (str(PROJECT / "stress_test_corpus"), "stress_test_corpus"),
 ]
 
-for package in ["fastapi", "uvicorn", "pydantic", "sqlalchemy", "pandas", "numpy", "sklearn", "pyro", "torch", "pypdf"]:
+for package in ["fastapi", "uvicorn", "pydantic", "sqlalchemy", "pandas", "numpy", "sklearn", "pyro", "torch", "pypdf", "anthropic"]:
     try:
         datas += copy_metadata(package)
     except Exception:
@@ -54,7 +54,9 @@ a = Analysis(
         "pyro",
         "sklearn",
         "scipy",
+        "anthropic",
     ]
+    + collect_submodules("anthropic")
     + collect_submodules("pyro")
     + collect_submodules("sklearn"),
     hookspath=[],

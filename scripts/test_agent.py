@@ -466,6 +466,126 @@ class JourneyChatTests(unittest.TestCase):
 
 
 
+NOTES = {'text': ('The gas stove is too expensive but I trust the community health worker who showed us.\n\n'
+                   'People say the smoke from the new stove makes food taste bad. It is not true, we cooked with it and the food was fine.\n\n'
+                   'My neighbour who is HIV positive says the stove helped and saved charcoal.'),
+         'name': 'Three synthetic notes', 'consent': 'synthetic'}
+
+
+class EncodingSkillTests(unittest.TestCase):
+    """The encoding skill: per-note keyword scores, sentiment and codebook, read-only, offline by default."""
+    setUp, chat = AgentTests.setUp, AgentTests.chat
+    card, thread, tool_results, started = JourneyChatTests.card, JourneyChatTests.thread, JourneyChatTests.tool_results, JourneyChatTests.started
+
+    @classmethod
+    def setUpClass(cls):
+        cls.client = TestClient(app)
+        cls.client.__enter__()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.client.__exit__(None, None, None)
+
+    def test_tool_encodes_each_note_with_its_words_and_saves_nothing(self):
+        fake, seen = scripted(('', [('encode_evidence', {})]), ('Here is the encoding.', []))
+        with patch.object(agent, 'provider_stream', fake), patch.object(agent.claude_encoder, 'read_one') as claude:
+            stream = events(self.chat('Encode these notes and give me the sentiment.', evidence=NOTES, settings={'preferred_skill': 'encoding'}))
+        claude.assert_not_called()  # keyword-only unless Claude is asked for
+        self.assertIn('Encoding & sentiment skill', seen[0]['system'])
+        self.assertIn('encode_evidence', [tool['name'] for tool in agent.TOOLS])
+        end = next(e for e in stream if e['type'] == 'tool_end')
+        self.assertTrue(end['ok'], end)
+        rows = end['meta']['encoding']['rows']
+        self.assertEqual([row['note'] for row in rows], ['note-1', 'note-2', 'note-3'])
+        result = self.tool_results()[-1]
+        self.assertFalse(result['saved'])
+        self.assertEqual(set(result['codebook']) >= {'trust', 'barrier', 'sentiment', 'misinformation_risk', 'rumour_stance', 'confidence'}, True)
+        first, second = result['notes'][0], result['notes'][1]
+        for key in ('trust', 'barrier', 'misinformation_risk', 'confidence'):
+            self.assertTrue(0 <= first[key] <= 1, key)
+        self.assertIn('expensive', first['matched']['affordability'])
+        self.assertIn('health worker', first['matched']['messenger'])
+        self.assertGreater(first['trust'], 0.5)
+        self.assertEqual(first['sentiment']['label'], 'negative')  # "too expensive" is a refusal word
+        self.assertEqual(first['sentiment']['method'], 'English keyword heuristic')
+        self.assertIn('too expensive', first['sentiment']['evidence']['negative'])
+        self.assertIn(second['rumour_stance'], ('spreading', 'contested', 'rejected'))
+        self.assertTrue(second['rumours'])
+        self.assertEqual(result['notes'][2]['sentiment']['label'], 'positive')
+        self.assertEqual(result['summary']['claude'], {'requested': False})
+        # Read-only: no experiment and no journey came from it.
+        self.assertEqual(self.client.get(f'/engine/workspaces/{self.workspace}/runs').json()['total'], 0)
+        self.assertIsNone(self.thread().get('journey_id'))
+
+    def test_claude_reads_only_notes_the_privacy_rule_allows(self):
+        from types import SimpleNamespace
+        enc = SimpleNamespace(trust_score=0.7, adoption_barrier_score=0.4, sentiment=-0.3, confidence=0.8)
+        diag = SimpleNamespace(misinformation_risk_score=0.2, evidence_spans={'trust': 'I trust the community health worker'})
+        fake, _ = scripted(('', [('encode_evidence', {'include_claude': True})]), ('Side by side.', []))
+        with patch.object(agent, 'provider_stream', fake), \
+                patch.object(agent.claude_encoder, 'status', return_value={'available': True, 'model': 'test', 'reason': None}), \
+                patch.object(agent.claude_encoder, 'read_one', return_value=(enc, diag, [])) as claude:
+            self.chat('Encode with Claude as well.', evidence=NOTES)
+        rows = self.tool_results()[-1]['notes']
+        self.assertEqual(claude.call_count, 2)  # the HIV note is a sensitive category: kept offline
+        self.assertTrue(rows[0]['claude']['sent'])
+        self.assertEqual(rows[0]['claude']['trust'], 0.7)
+        self.assertEqual(rows[0]['sentiment']['agreement']['labels']['claude'], 'negative')
+        self.assertFalse(rows[2]['claude']['sent'])
+        self.assertIn('sensitive-category', rows[2]['claude']['reason'])
+        sent_texts = ' '.join(call.args[0].text for call in claude.call_args_list)
+        self.assertNotIn('HIV', sent_texts)
+
+    def test_unconfirmed_consent_or_no_key_keeps_everything_offline(self):
+        fake, _ = scripted(('', [('encode_evidence', {'include_claude': True})]), ('ok', []))
+        with patch.object(agent, 'provider_stream', fake), \
+                patch.object(agent.claude_encoder, 'status', return_value={'available': True, 'model': 'test', 'reason': None}), \
+                patch.object(agent.claude_encoder, 'read_one') as claude:
+            self.chat('Encode with Claude.', evidence=NOTES | {'consent': 'unconfirmed'})
+        claude.assert_not_called()
+        self.assertTrue(all('permission unconfirmed' in row['claude']['reason'] for row in self.tool_results()[-1]['notes']))
+        fake, _ = scripted(('', [('encode_evidence', {'include_claude': True})]), ('ok', []))
+        with patch.object(agent, 'provider_stream', fake), patch.object(agent.claude_encoder, 'read_one') as claude:
+            self.chat('Encode with Claude.', evidence=NOTES)
+        claude.assert_not_called()  # no Anthropic key in the tests
+        self.assertFalse(self.tool_results()[-1]['summary']['claude']['available'])
+
+    def test_journey_records_are_encoded_without_changing_the_journey(self):
+        body = self.started()
+        self.card('/records', records=[{'text': NOTE, 'admin_unit': 'Kicukiro / Niboye', 'source_name': 'Field team', 'period': '2026-Q2',
+                                        'consent': 'synthetic'}])
+        before = self.client.get(f"/engine/workspaces/{self.workspace}/journeys/{body['journey_id']}?full=true").json()
+        fake, _ = scripted(('', [('encode_evidence', {})]), ('ok', []))
+        with patch.object(agent, 'provider_stream', fake):
+            self.chat('Encode the journey notes.')
+        result = self.tool_results()[-1]
+        self.assertEqual(result['summary']['source'], 'journey records')
+        self.assertEqual(result['notes'][0]['place'], 'Kicukiro / Niboye')
+        after = self.client.get(f"/engine/workspaces/{self.workspace}/journeys/{body['journey_id']}?full=true").json()
+        self.assertEqual(before, after)
+
+    def test_no_evidence_is_an_error_the_model_can_explain(self):
+        fake, _ = scripted(('', [('encode_evidence', {})]), ('Please attach notes.', []))
+        with patch.object(agent, 'provider_stream', fake):
+            end = next(e for e in events(self.chat('Encode the notes.')) if e['type'] == 'tool_end')
+        self.assertFalse(end['ok'])
+        self.assertIn('No evidence', end['error'])
+
+    def test_direct_endpoint_needs_no_model_and_creates_no_chat(self):
+        url = f'/agent/workspaces/{self.workspace}/threads/{THREAD}/encoding'
+        with patch.object(agent.claude_encoder, 'read_one') as claude:
+            body = self.client.post(url, json={'evidence': NOTES})
+        self.assertEqual(body.status_code, 200, body.text)
+        claude.assert_not_called()
+        self.assertEqual(len(body.json()['rows']), 3)
+        self.assertEqual(self.client.get(f'/agent/workspaces/{self.workspace}/threads/{THREAD}').status_code, 404)
+        self.assertEqual(self.client.post(url, json={}).status_code, 422)
+
+    def test_skill_setting_is_whitelisted(self):
+        self.assertEqual(agent._clean_settings({'preferred_skill': 'encoding'})['preferred_skill'], 'encoding')
+        self.assertNotIn('preferred_skill', agent._clean_settings({'preferred_skill': 'delete_everything'}))
+
+
 class LearningTests(unittest.TestCase):
     """The assistant learns only from what researchers checked, recalls it at once, and shares only answers."""
     setUp_base, chat = AgentTests.setUp, AgentTests.chat

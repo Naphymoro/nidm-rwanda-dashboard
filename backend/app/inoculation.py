@@ -4,7 +4,9 @@ import urllib.error
 from typing import Any, Dict, List, Optional
 
 from .encoding import (
+    ALL_TOPICS,
     PROVIDER_DEFAULTS,
+    analyse_text,
     OpenAI,
     _default_base_url,
     _extract_json,
@@ -13,7 +15,7 @@ from .encoding import (
     llm_provider_status,
     normalize_provider,
 )
-from .llm_prompts import INOCULATION_DIAGNOSIS_SYSTEM_PROMPT, INOCULATION_DIAGNOSIS_USER_TEMPLATE
+from .llm_prompts import INOCULATION_DIAGNOSIS_SYSTEM_PROMPT, inoculation_prompt
 from .schemas import EncodedNarrative, InoculationEncoding, NarrativeRecord
 
 
@@ -71,6 +73,10 @@ def _pick_group(text: str) -> str:
 def _pick_threat_type(text: str, counts: Dict[str, int]) -> str:
     if counts["safety"] and counts["misinformation"]:
         return "safety_misinformation"
+    if counts.get("rumour") and counts["misinformation"]:
+        # a rumour without safety words: the claim's subject decides (cost, fuel, distrust), else a health or safety claim
+        return ("affordability_fear" if counts["cost"] else "institutional_distrust" if counts["distrust"]
+                else "fuel_access_claim" if counts["fuel"] else "safety_misinformation")
     if counts["cost"]:
         return "affordability_fear"
     if counts["fuel"]:
@@ -88,7 +94,7 @@ def _pick_threat_type(text: str, counts: Dict[str, int]) -> str:
 
 def _pick_mechanism(text: str, counts: Dict[str, int]) -> str:
     lower = text.lower()
-    if any(word in lower for word in ["rumor", "rumour", "they say", "people say", "heard"]):
+    if counts.get("rumour") or any(word in lower for word in ["rumor", "rumour", "they say", "people say", "heard"]):
         return "rumor"
     if counts["safety"] and any(word in lower for word in ["explode", "burn", "poison", "danger"]):
         return "fear_appeal"
@@ -134,32 +140,54 @@ def _make_counter_text(threat_type: str, messenger: str) -> Dict[str, str]:
     }
 
 
+def intervention_parameters(threat: float, misinformation: float, refutability: float, messenger_fit: float,
+                            resilience: float, reactance: float, cultural: float) -> Dict[str, float]:
+    """The model levers from the diagnosis scores (0-1 each). One formula whoever scored the note: the keyword
+    heuristic or Claude supplies the scores, these fixed rules turn them into parameters."""
+    strength = _clamp(0.10 + threat * 0.20 + misinformation * 0.20 + refutability * 0.18 + messenger_fit * 0.14 - reactance * 0.08)
+    return {
+        "inoculation_strength": round(strength, 3),
+        "misinformation_decay": round(_clamp(0.04 + refutability * 0.22 + messenger_fit * 0.12), 3),
+        "resistance_growth": round(_clamp(0.04 + resilience * 0.24 + messenger_fit * 0.10), 3),
+        "trust_shift": round(_clamp(0.01 + messenger_fit * 0.09 + refutability * 0.05), 3),
+        "barrier_shift": round(-_clamp(0.01 + refutability * 0.06 + misinformation * 0.03), 3),
+        "reactance_penalty": round(_clamp(reactance * (0.45 + cultural * 0.35)), 3),
+        "trusted_messenger_fit": round(messenger_fit, 3),
+        "misinformation_risk": round(misinformation, 3),
+    }
+
+
 def diagnose_inoculation_rule_based(
     record: NarrativeRecord,
     encoded: Optional[EncodedNarrative] = None,
     note: str = "deterministic inoculation heuristic fallback",
 ) -> InoculationEncoding:
+    """Keyword diagnosis from the encoder's word lists (with the journey's topic when the encoding carries it, else every
+    topic's lists), its negation and its rumour stance: a rumour that is endorsed or spreading needs a booster; one that
+    the note rejects lowers the risk. The note's country and place do not change any score."""
     text = record.text or ""
     lower = text.lower()
     provenance = record.metadata.provenance or {}
     route = str(provenance.get("evidence_mode") or record.metadata.source_type or "").lower()
+    evidence = (encoded.keyword_evidence if encoded is not None else None) or {}
+    topic = evidence.get("topic") or ALL_TOPICS
+    analysis = analyse_text(text, topic)
+    kc = analysis["counts"]
+    rumour_stance = analysis["rumour_stance"]
     counts = {
-        "misinformation": _hits(lower, ["rumor", "rumour", "false", "fake", "misleading", "claim", "heard", "myth", "witchcraft"]),
-        "safety": _hits(lower, ["unsafe", "safe", "explode", "explosion", "burn", "pressure", "danger", "poison"]),
-        "cost": _hits(lower, ["cost", "expensive", "price", "money", "loan", "subsidy", "afford", "saving", "payment"]),
-        "fuel": _hits(lower, ["fuel", "charcoal", "firewood", "lpg", "electricity", "pellet", "supply"]),
-        "distrust": _hits(lower, ["distrust", "doubt", "cheated", "broken", "failed", "promise", "government", "programme", "program"]),
-        "culture": _hits(lower, ["tradition", "traditional", "culture", "elder", "taste", "custom", "indigenous", "ancestral"]),
-        "social": _hits(lower, ["people", "neighbour", "neighbor", "family", "women", "group", "church", "cooperative", "peer", "meeting"]),
-        "maintenance": _hits(lower, ["repair", "maintenance", "spare", "warranty", "technician", "broken"]),
-        "positive": _hits(lower, ["trusted", "demonstration", "showed", "trained", "saved", "less smoke", "faster", "benefit"]),
-        "emotion": _hits(lower, ["fear", "afraid", "worried", "angry", "ashamed", "hope", "relieved", "proud", "stress"]),
-        "local": _hits(lower, ["district", "sector", "village", "cell", "market", "community", "province"]),
+        "misinformation": kc["misinformation"] + kc["rumour_endorsed"],
+        "safety": kc["safety"],
+        "cost": kc["affordability"],
+        "fuel": kc["fuel_access"],
+        "distrust": kc["trust_negative"],
+        "culture": kc["habit"] + _hits(lower, ["traditional", "culture", "elder", "indigenous", "ancestral"]),
+        "social": kc["social"],
+        "maintenance": _hits(lower, ["repair", "maintenance", "spare", "warranty", "broken", "break"]),
+        "positive": kc["trust_positive"] + kc["positive_stance"] + kc["rumour_rejected"],
+        "emotion": kc["emotion"],
+        "local": kc["local_grounding"],
+        "rumour": len(analysis["rumours"]),
     }
-    if record.metadata.country:
-        counts["local"] += 1
-    if record.metadata.admin_unit:
-        counts["local"] += 1
     if "indigenous" in route:
         counts["culture"] += 2
 
@@ -179,25 +207,22 @@ def diagnose_inoculation_rule_based(
     barrier = encoded.adoption_barrier_score if encoded and encoded.adoption_barrier_score is not None else 0.40
     encoded_conf = encoded.confidence if encoded and encoded.confidence is not None else 0.45
 
-    threat_score = _clamp(0.18 + 0.10 * counts["misinformation"] + 0.08 * counts["safety"] + 0.05 * counts["emotion"] + 0.05 * barrier)
-    misinformation_score = _clamp(0.12 + 0.13 * counts["misinformation"] + 0.08 * counts["safety"] + 0.05 * counts["distrust"])
-    identity_score = _clamp(0.08 + 0.11 * counts["culture"] + 0.04 * counts["social"])
-    reactance_score = _clamp(0.10 + 0.09 * counts["distrust"] + 0.04 * counts["culture"] + 0.04 * (1 - trust))
-    cultural_score = _clamp(0.10 + 0.13 * counts["culture"] + (0.10 if "indigenous" in route else 0.0))
-    refutability = _clamp(0.22 + 0.07 * counts["local"] + 0.07 * counts["positive"] + 0.04 * trust - 0.03 * reactance_score)
-    messenger_fit = _clamp(0.28 + 0.08 * counts["local"] + 0.08 * counts["positive"] + 0.06 * trust)
+    threat_score = _clamp(0.18 + 0.10 * min(counts["misinformation"], 4) + 0.08 * min(counts["safety"], 3) + 0.05 * min(counts["emotion"], 3) + 0.05 * barrier)
+    # The rumour's stance sets the level; rumour words, safety and distrust words add a little within it.
+    stance_level = {"none": 0.12, "rejected": 0.18, "reported": 0.32, "contested": 0.45, "spreading": 0.52, "endorsed": 0.6}
+    misinformation_score = _clamp(stance_level[rumour_stance] + 0.03 * min(counts["misinformation"], 4)
+                                  + 0.03 * min(counts["safety"], 3) + 0.03 * min(counts["distrust"], 3))
+    identity_score = _clamp(0.08 + 0.11 * min(counts["culture"], 4) + 0.04 * min(counts["social"], 4))
+    reactance_score = _clamp(0.10 + 0.09 * min(counts["distrust"], 4) + 0.04 * min(counts["culture"], 4) + 0.04 * (1 - trust))
+    cultural_score = _clamp(0.10 + 0.13 * min(counts["culture"], 4) + (0.10 if "indigenous" in route else 0.0))
+    refutability = _clamp(0.22 + 0.07 * min(counts["local"], 3) + 0.07 * min(counts["positive"], 4) + 0.04 * trust - 0.03 * reactance_score)
+    messenger_fit = _clamp(0.28 + 0.08 * min(counts["local"], 3) + 0.08 * min(counts["positive"], 4) + 0.06 * trust)
     resilience = _clamp(0.24 + 0.20 * trust + 0.18 * refutability + 0.12 * messenger_fit - 0.12 * misinformation_score)
-    confidence = _clamp(0.30 + 0.10 * encoded_conf + 0.05 * counts["local"] + min(len(text.split()), 160) / 900)
-    booster_needed = misinformation_score >= 0.45 or reactance_score >= 0.48 or cultural_score >= 0.55
+    confidence = _clamp(0.30 + 0.10 * encoded_conf + 0.03 * min(counts["local"], 3) + min(analysis["words"], 160) / 900)
+    booster_needed = (rumour_stance in ("endorsed", "spreading", "contested") or misinformation_score >= 0.45
+                      or reactance_score >= 0.48 or cultural_score >= 0.55)
+    rumour_line = "; ".join(f'{r["stance"]}: "{r["sentence"][:90]}"' for r in analysis["rumours"])
     counter = _make_counter_text(threat_type, messenger)
-    inoculation_strength = _clamp(
-        0.10
-        + threat_score * 0.20
-        + misinformation_score * 0.20
-        + refutability * 0.18
-        + messenger_fit * 0.14
-        - reactance_score * 0.08
-    )
 
     return InoculationEncoding(
         narrative_id=record.narrative_id,
@@ -224,23 +249,18 @@ def diagnose_inoculation_rule_based(
         narrative_resilience_score=round(resilience, 3),
         confidence=round(confidence, 3),
         evidence_spans={
-            "threat": _first_span(text, ["rumor", "rumour", "false", "unsafe", "explode", "expensive", "fuel", "government"]),
+            "threat": (analysis["rumours"][0]["sentence"] if analysis["rumours"] else None) or _first_span(text, ["rumor", "rumour", "false", "unsafe", "explode", "expensive", "fuel", "government"]),
             "source": _first_span(text, ["health worker", "leader", "elder", "neighbor", "neighbour", "radio", "whatsapp", "vendor"]),
             "trigger": _first_span(text, ["fear", "afraid", "cost", "expensive", "tradition", "people", "family", "repair"]),
             "messenger": _first_span(text, ["trusted", "demonstration", "showed", "trained", "health worker", "leader", "neighbour", "neighbor"]),
             "uncertainty": None if confidence > 0.55 else "Narrative is short, ambiguous, or weakly grounded.",
+            "rumour_stance": rumour_stance,
+            "rumour": rumour_line or None,
         },
-        intervention_parameters={
-            "inoculation_strength": round(inoculation_strength, 3),
-            "misinformation_decay": round(_clamp(0.04 + refutability * 0.22 + messenger_fit * 0.12), 3),
-            "resistance_growth": round(_clamp(0.04 + resilience * 0.24 + messenger_fit * 0.10), 3),
-            "trust_shift": round(_clamp(0.01 + messenger_fit * 0.09 + refutability * 0.05), 3),
-            "barrier_shift": round(-_clamp(0.01 + refutability * 0.06 + misinformation_score * 0.03), 3),
-            "reactance_penalty": round(_clamp(reactance_score * (0.45 + cultural_score * 0.35)), 3),
-            "trusted_messenger_fit": round(messenger_fit, 3),
-            "misinformation_risk": round(misinformation_score, 3),
-        },
-        model_notes=f"{note}; threat={threat_type}; mechanism={mechanism}; human review required before field use.",
+        intervention_parameters=intervention_parameters(threat_score, misinformation_score, refutability, messenger_fit,
+                                                        resilience, reactance_score, cultural_score),
+        model_notes=(f"{note}; threat={threat_type}; mechanism={mechanism}; rumour stance={rumour_stance}"
+                     f"{' (' + rumour_line + ')' if rumour_line else ''}; human review required before field use."),
     )
 
 
@@ -280,7 +300,7 @@ def _messages(record: NarrativeRecord, encoded: Optional[EncodedNarrative]) -> L
         {"role": "system", "content": INOCULATION_DIAGNOSIS_SYSTEM_PROMPT},
         {
             "role": "user",
-            "content": INOCULATION_DIAGNOSIS_USER_TEMPLATE.format(text=record.text, encoding=encoding_payload),
+            "content": inoculation_prompt(record.text, encoding_payload),
         },
     ]
 
@@ -314,19 +334,13 @@ def _diagnose_openai_compatible(
 
 
 def _diagnose_anthropic(record: NarrativeRecord, encoded: Optional[EncodedNarrative], api_key: Optional[str], model: Optional[str]) -> InoculationEncoding:
+    """Claude through the official SDK and the journey's reader; the levers come from intervention_parameters."""
+    from . import claude_encoder
     key = _provider_key("anthropic", api_key)
     if not key:
         return diagnose_inoculation_rule_based(record, encoded, "anthropic key missing; deterministic inoculation fallback")
-    body = {
-        "model": model or PROVIDER_DEFAULTS["anthropic"]["model"],
-        "max_tokens": 1300,
-        "temperature": 0.15,
-        "system": INOCULATION_DIAGNOSIS_SYSTEM_PROMPT,
-        "messages": [{"role": "user", "content": INOCULATION_DIAGNOSIS_USER_TEMPLATE.format(text=record.text, encoding=json.dumps(encoded.model_dump() if encoded else {}))}],
-    }
-    result = _post_json(PROVIDER_DEFAULTS["anthropic"]["base_url"] or "", body, {"x-api-key": key, "anthropic-version": "2023-06-01"})
-    content = "".join(part.get("text", "") for part in result.get("content", []) if isinstance(part, dict))
-    return _diagnosis_from_data(record, _extract_json(content), "anthropic inoculation diagnosis")
+    _, diagnosis, _ = claude_encoder.read_one(record, key, model)
+    return diagnosis
 
 
 def _diagnose_gemini(
@@ -343,7 +357,7 @@ def _diagnose_gemini(
     root = (base_url or PROVIDER_DEFAULTS["gemini"]["base_url"] or "").rstrip("/")
     url = f"{root}/models/{model_name}:generateContent?key={key}"
     body = {
-        "contents": [{"role": "user", "parts": [{"text": f"{INOCULATION_DIAGNOSIS_SYSTEM_PROMPT}\n\n{INOCULATION_DIAGNOSIS_USER_TEMPLATE.format(text=record.text, encoding=json.dumps(encoded.model_dump() if encoded else {}))}"}]}],
+        "contents": [{"role": "user", "parts": [{"text": f"{INOCULATION_DIAGNOSIS_SYSTEM_PROMPT}\n\n{inoculation_prompt(record.text, json.dumps(encoded.model_dump() if encoded else {}))}"}]}],
         "generationConfig": {"temperature": 0.15},
     }
     result = _post_json(url, body, {})

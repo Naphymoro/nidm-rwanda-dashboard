@@ -11,6 +11,7 @@ The model folder (model.onnx, tokenizer.json, labels.json, card.json) is found a
 import json
 import logging
 import os
+import re
 import threading
 from pathlib import Path
 
@@ -74,3 +75,92 @@ def classify(text):
     by_label = {label: round(float(p), 4) for label, p in zip(labels, probabilities)}
     return {'label': labels[int(probabilities.argmax())], 'probabilities': by_label,
             'score': round(by_label.get('positive', 0.0) - by_label.get('negative', 0.0), 4)}
+
+
+# ---------------------------------------------------------------- one entry point for every sentiment method
+NEUTRAL_BAND = 0.1  # |score| up to this reads as neutral (the same band as Claude's counts in the journey)
+KEYWORD_METHOD = 'English keyword heuristic'
+SENTIMENT_LISTS = {'positive_stance': 1, 'feeling_positive': 1, 'negative_stance': -1, 'feeling_negative': -1}
+# Common Kinyarwanda function words: enough to tell a Kinyarwanda note from an English one, not a language model.
+KINYARWANDA_WORDS = {'ni', 'na', 'kandi', 'ariko', 'ntabwo', 'cyane', 'abantu', 'umuntu', 'iyi', 'ibi', 'ubu', 'nta', 'kuko',
+                     'mu', 'ku', 'bya', 'rya', 'ya', 'wa', 'ba', 'yo', 'ko', 'ngo', 'ndetse', 'imbabura', 'amakara', 'inkwi',
+                     'guteka', 'twe', 'bavuga', 'bavuze', 'neza', 'nabi', 'murakoze', 'yego', 'oya', 'iki', 'buri', 'gusa'}
+
+
+def label_of(score):
+    if score is None:
+        return None
+    return 'positive' if score > NEUTRAL_BAND else 'negative' if score < -NEUTRAL_BAND else 'neutral'
+
+
+def detect_language(text):
+    """'rw' when at least a fifth of the words (and two or more) are common Kinyarwanda words, else 'en'."""
+    words = [w.lower() for w in re.findall(r"[A-Za-z']+", text or '')]
+    hits = sum(w in KINYARWANDA_WORDS for w in words)
+    return 'rw' if words and hits >= 2 and hits / len(words) >= 0.2 else 'en'
+
+
+def _keyword(text):
+    from . import encoding  # lazy: encoding imports this module
+    analysis = encoding.analyse_text(text)
+    scaled = encoding.scaled_counts(analysis['counts'], analysis['scale'])
+    score = round(max(-0.8, min(0.8, encoding.sentiment_score(scaled))), 3)  # the clamp encode_rule_based applies
+    evidence = {'positive': [], 'negative': []}
+    for name, sign in SENTIMENT_LISTS.items():
+        evidence['positive' if sign > 0 else 'negative'] += list(dict.fromkeys(analysis['matches'].get(name, [])))
+    signals = len(evidence['positive']) + len(evidence['negative'])
+    mixed = bool(evidence['positive'] and evidence['negative'])
+    confidence = 0.3 if not signals else min(0.7, 0.4 + 0.1 * signals) - (0.15 if mixed else 0.0)
+    return {'method': KEYWORD_METHOD, 'score': score, 'label': label_of(score), 'confidence': round(confidence, 2),
+            'evidence': evidence, 'negated': [w for w in analysis['negated'] if any(k in w for k in SENTIMENT_LISTS)]}
+
+
+def analyse_sentiment(text, language='auto', claude_score=None):
+    """Sentiment of one text by every method that can read it, with the one the engine uses first.
+
+    language: 'en', 'rw' or 'auto' (a simple word check). Methods: the English keyword heuristic (always runs, but on
+    Kinyarwanda it can only say neutral, so it is not used as the answer there); the AfriSenti classifier when installed;
+    Claude's judgement when the caller already has one (claude_score, -1 to 1; this function never calls Claude).
+    The answer is the classifier's when it ran (as in the journey's encoder), else the keyword score; on Kinyarwanda
+    without the classifier the answer is neutral with confidence 0.1 and a note saying it was not really read.
+    Returns {label, score (-1..1), method, confidence, evidence {positive, negative}, language, methods {...},
+    agreement {...} or None, available_methods [...], note}."""
+    text = text or ''
+    language = detect_language(text) if language not in ('en', 'rw') else language
+    keyword = _keyword(text)
+    methods = {'keyword': keyword}
+    classified = classify(text)
+    if classified:
+        methods['classifier'] = {'method': METHOD, 'score': classified['score'], 'label': classified['label'],
+                                 'confidence': round(max(classified['probabilities'].values()), 3),
+                                 'probabilities': classified['probabilities']}
+    if isinstance(claude_score, (int, float)) and not isinstance(claude_score, bool):
+        score = round(max(-1.0, min(1.0, float(claude_score))), 3)
+        methods['claude'] = {'method': "Claude's judgement (a judgement, not a measurement)", 'score': score, 'label': label_of(score)}
+    note = None
+    if 'classifier' in methods:
+        primary = methods['classifier']
+    elif language == 'rw':
+        keyword['usable'] = False
+        primary = {'method': KEYWORD_METHOD + ' (cannot read Kinyarwanda)', 'score': 0.0, 'label': 'neutral', 'confidence': 0.1}
+        note = ('Kinyarwanda text and no sentiment classifier installed: the English keyword reader cannot read it, so '
+                '"neutral" here means "not read". Install the AfriSenti classifier or add a checked English translation.')
+    else:
+        primary = keyword
+    # Agreement only between methods that really read the text.
+    readers = {name: m['label'] for name, m in methods.items() if m.get('usable', True)}
+    agreement = None
+    if len(readers) > 1:
+        agreement = {'labels': readers, 'agree': len(set(readers.values())) == 1,
+                     'max_score_gap': round(max(methods[n]['score'] for n in readers) - min(methods[n]['score'] for n in readers), 3)}
+    loaded = _load()
+    available = [{'method': 'keyword', 'available': True, 'note': 'English word lists (encoding.py); reads English only.'},
+                 {'method': 'classifier', 'available': bool(loaded),
+                  'note': METHOD + (': installed.' if loaded else f': not installed (model folder {folder()}).')},
+                 {'method': 'claude', 'available': 'claude' in methods,
+                  'note': "Claude's judgement: included when the note was read by Claude (journey Claude encoder, or the "
+                          "encoding skill with Claude allowed); never for notes with personal-data, sensitive or instruction-like flags."}]
+    return {'label': primary['label'], 'score': primary['score'], 'method': primary['method'],
+            'confidence': primary.get('confidence'), 'evidence': keyword['evidence'], 'language': language,
+            'methods': methods, 'agreement': agreement, 'available_methods': available, 'note': note,
+            'neutral_band': NEUTRAL_BAND}

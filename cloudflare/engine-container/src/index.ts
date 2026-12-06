@@ -1,6 +1,6 @@
 import { Container, getContainer } from "@cloudflare/containers";
 import { sharedAnswers } from "./shared-answers";
-import { aiProxy, visitorAllowed, visitorRefusal } from "./ai";
+import { aiProxy, toBase64, visitorAllowed, visitorRefusal } from "./ai";
 
 // Required by the containers library once a deployment has used outbound interception (an earlier version did; its
 // settings persist): without this export every container start fails with "ctx.exports.ContainerProxy is undefined".
@@ -13,15 +13,22 @@ interface Env {
   NDIM_MIRROR_TOKEN: string;
   NDIM_SYNC_TOKENS?: string; // access keys for shared answers (src/shared-answers.ts); never given to the container
   DATABASE_URL?: string;
+  NDIM_ACCESS_TOKEN?: string; // locks the engine's data routes (backend/app/security.py); unset: open demo
+  NDIM_HOSTED_REAL_DATA?: string; // "1": the hosted engine accepts non-synthetic records
   AI: Ai;
   NDIM_AI_TOKEN?: string; // the engine's key for /__ai (src/ai.ts); unset: no research assistant
   NDIM_AI_MODEL?: string;
   NDIM_AI_BASE_URL?: string; // this Worker's public /__ai/v1: the container reaches the Worker over the internet
   NDIM_AI_DAILY_NEURONS?: string;
   NDIM_AI_VISITOR_MESSAGES?: string;
+  NDIM_AI_WHISPER_MODEL?: string; // recordings (src/ai.ts transcription); default @cf/openai/whisper-large-v3-turbo
+  NDIM_AI_DAILY_AUDIO_MINUTES?: string;
+  NDIM_AI_VISITOR_RECORDINGS?: string;
+  NDIM_AI_MAX_AUDIO_MB?: string;
 }
 
 const assistantOn = (env: Env) => Boolean(env.NDIM_AI_TOKEN && env.NDIM_AI_MODEL && env.NDIM_AI_BASE_URL);
+const transcriptionOn = (env: Env) => Boolean(env.NDIM_AI_TOKEN && env.NDIM_AI_BASE_URL);
 
 // The engine's data folder outlives the container through D1. The Worker restores it into each new container before
 // any visitor's request, and pulls what changed after requests (backend/app/durable_mirror.py describes the engine's
@@ -31,12 +38,6 @@ const PULL_AFTER_SECONDS = 15; // chat replies are written while they stream: pu
 
 async function ensureTable(db: D1Database) {
   await db.prepare("CREATE TABLE IF NOT EXISTS files (key TEXT PRIMARY KEY, body BLOB NOT NULL, updated_at TEXT NOT NULL)").run();
-}
-
-function toBase64(bytes: Uint8Array) {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(binary);
 }
 
 function fromBase64(text: string) {
@@ -91,6 +92,10 @@ export class NdimEngine extends Container<Env> {
       NDIM_ALLOWED_ORIGINS: env.NDIM_ALLOWED_ORIGINS,
       NDIM_MIRROR_TOKEN: env.NDIM_MIRROR_TOKEN,
       ...(env.DATABASE_URL ? { DATABASE_URL: env.DATABASE_URL } : {}),
+      // Hosted access lock (backend/app/security.py): with NDIM_ACCESS_TOKEN set (a Worker secret) every data route needs
+      // it; unset, the public demo stays open and synthetic-only. NDIM_HOSTED_REAL_DATA="1" admits non-synthetic records.
+      ...(env.NDIM_ACCESS_TOKEN ? { NDIM_ACCESS_TOKEN: env.NDIM_ACCESS_TOKEN } : {}),
+      ...(env.NDIM_HOSTED_REAL_DATA ? { NDIM_HOSTED_REAL_DATA: env.NDIM_HOSTED_REAL_DATA } : {}),
       // The engine's research assistant, on Workers AI through this Worker (src/ai.ts). NDIM_AGENT_PUBLIC: open to
       // visitors without an access token, because the Worker caps use per day and per visitor.
       ...(assistantOn(env) ? {
@@ -100,6 +105,8 @@ export class NdimEngine extends Container<Env> {
         OPENAI_COMPATIBLE_API_KEY: env.NDIM_AI_TOKEN!,
         NDIM_AGENT_PUBLIC: "1",
       } : {}),
+      // Interview recordings: the engine sends audio to /__ai/v1/audio/transcriptions (backend/app/transcription.py).
+      ...(transcriptionOn(env) ? { NDIM_AI_TOKEN: env.NDIM_AI_TOKEN!, NDIM_AI_BASE_URL: env.NDIM_AI_BASE_URL! } : {}),
     };
   }
 
@@ -229,6 +236,11 @@ export default {
     if (path === "/agent/chat" && request.method === "POST" && assistantOn(env) && !request.headers.has("X-NDIM-User-Key")
         && !(await visitorAllowed(request, env))) {
       return visitorRefusal();
+    }
+    // Recordings sent with the visitor's own key are not counted here either (the engine uses it only if they choose it).
+    if (path === "/engine/transcribe" && request.method === "POST" && transcriptionOn(env) && !request.headers.has("X-NDIM-User-Key")
+        && !(await visitorAllowed(request, env, "recordings"))) {
+      return visitorRefusal("recordings");
     }
     if (path.startsWith("/__mirror")) {
       return new Response("Not Found", { status: 404 }); // the mirror routes are the Worker's, never a visitor's

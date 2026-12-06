@@ -49,24 +49,77 @@ def apply_inoculation_parameters(parameters: Dict[str, float], diagnoses: List[I
     return updated
 
 
-def evidence_grade(records: List[NarrativeRecord], encoded: List[EncodedNarrative]) -> Dict[str, str | float]:
+NEAR_DUPLICATE = 0.8  # word-set overlap (Jaccard) at or above which two notes count as near-duplicates
+MIN_SITES = 3
+READINESS = {"B": "pilot_ready_with_review", "C": "exploratory", "D": "learning_only"}
+
+
+def _site(record: NarrativeRecord) -> str:
+    unit = (record.metadata.admin_unit or "").lower()
+    return " / ".join(part.strip() for part in unit.replace("\\", "/").split("/") if part.strip()) or "unknown"
+
+
+def _words(text: str) -> set:
+    import re
+    return set(re.findall(r"[a-z\u00c0-\u024f']+", (text or "").lower()))
+
+
+def near_duplicate_groups(records: List[NarrativeRecord]) -> int:
+    """How many distinct notes remain after near-duplicates (word overlap >= NEAR_DUPLICATE) are merged."""
+    words = [_words(record.text) for record in records]
+    parent = list(range(len(records)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    for i in range(len(words)):
+        for j in range(i + 1, len(words)):
+            union = words[i] | words[j]
+            if union and len(words[i] & words[j]) / len(union) >= NEAR_DUPLICATE:
+                parent[root(i)] = root(j)
+    return len({root(i) for i in range(len(records))})
+
+
+def evidence_grade(records: List[NarrativeRecord], encoded: List[EncodedNarrative]) -> Dict[str, object]:
+    """A coarse screen of how much evidence there is, never a verdict that it is fit for policy.
+
+    Counts distinct notes (near-duplicates merged) and distinct sites (admin_unit, case and spacing ignored). One site
+    caps the grade at D and two at C. It does not assess sampling, representativeness or coding accuracy."""
     count = len(records)
+    distinct = near_duplicate_groups(records)
+    sites: Dict[str, int] = {}
+    for record in records:
+        sites[_site(record)] = sites.get(_site(record), 0) + 1
     confidence = sum((item.confidence or 0.0) for item in encoded) / len(encoded) if encoded else 0.0
-    if count >= 20 and confidence >= 0.70:
+    if distinct >= 20 and confidence >= 0.70 and len(sites) >= MIN_SITES:
         grade = "B"
-        readiness = "policy_use_with_review"
-    elif count >= 5 and confidence >= 0.55:
+    elif distinct >= 5 and confidence >= 0.55 and len(sites) >= 2:
         grade = "C"
-        readiness = "pilot_or_targeted_policy_only"
     else:
         grade = "D"
-        readiness = "do_not_use_for_policy_yet"
+    warnings = []
+    if len(sites) < MIN_SITES:
+        warnings.append(f"Only {len(sites)} distinct place(s): the notes cannot show differences between places or "
+                        f"speak for a wider area (at least {MIN_SITES} are needed for grade B).")
+    if distinct < count:
+        warnings.append(f"{count - distinct} of {count} notes are near-duplicates of another note (word overlap "
+                        f">= {NEAR_DUPLICATE}); the grade counts {distinct} distinct notes.")
+    if grade == "D":
+        warnings.append("Evidence is thin, from too few places, or low-confidence; use for learning only.")
     return {
         "grade": grade,
-        "readiness": readiness,
+        "readiness": READINESS[grade],
         "accepted_records": float(count),
+        "distinct_records": float(distinct),
+        "distinct_sites": len(sites),
+        "records_per_site": dict(sorted(sites.items())),
         "mean_encoder_confidence": confidence,
-        "warning": "" if grade in {"B", "C"} else "Evidence is thin or low-confidence; use for learning, not final policy decisions.",
+        "warnings": warnings,
+        "warning": " ".join(warnings),
+        "basis": "number of distinct notes and places and mean encoder confidence only; not sampling, "
+                 "representativeness or coding accuracy. No grade means the evidence is ready for policy.",
     }
 
 
@@ -121,7 +174,7 @@ def run_experiment_pipeline(
             "average_trust": parameters["trust_score"],
             "average_barrier": parameters["barrier_score"],
             "evidence_grade": grade["grade"],
-            "policy_readiness": grade["readiness"],
+            "readiness": grade["readiness"],
             "evidence_warning": grade["warning"],
             "mean_inoculation_strength": inoculation_summary.get("inoculation_strength", 0.0),
             "mean_misinformation_risk": inoculation_summary.get("misinformation_risk", 0.0),

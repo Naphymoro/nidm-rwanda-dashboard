@@ -416,3 +416,56 @@ dl.prov dd{margin:0;overflow-wrap:anywhere}
 .tex-inline .katex{font-size:1em}
 .md .katex-display{margin:6px 0;overflow-x:auto;overflow-y:hidden}
 .md .md-math{display:block}
+/* Add a recording (journey card): progress, the draft's warnings and its timed passages */
+.rec-progress{display:grid;gap:6px;font-size:13px}
+.rec-progress progress{width:100%;height:8px;accent-color:var(--primary)}
+details.more ul.rec-warnings{list-style:none;margin:0;padding:0;display:grid;gap:6px}
+.rec-segments{margin:6px 0 0;padding-left:20px;display:grid;gap:4px;font-size:13px;max-height:240px;overflow:auto}
+.rec-segments li.unsure span{text-decoration:underline wavy var(--warn);text-underline-offset:3px}
+.rec-audio{width:100%}
+.rec-pair{display:grid;grid-template-columns:1fr 1fr;gap:8px 12px}
+@media (max-width:720px){.rec-pair{grid-template-columns:1fr}}
+.rec-translate{display:grid;gap:6px}
+.rec-translate .actions{align-items:center}
+
+/* Encoding & sentiment skill: compact per-note table; matched words on hover, evidence on click */
+.enc-card{gap:8px}
+.enc-scroll{overflow-x:auto}
+.enc-table{width:100%;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}
+.enc-table th,.enc-table td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+.enc-table thead th{font-weight:600;color:var(--muted);font-size:12px}
+.enc-row{cursor:pointer}
+.enc-row:hover,.enc-row:focus-visible{background:var(--hover);outline:none}
+.enc-row[aria-expanded="true"]{background:var(--soft)}
+.enc-note{font-weight:600}
+.enc-sent{white-space:nowrap}
+.enc-sent.positive{color:var(--ok)}
+.enc-sent.negative{color:var(--bad)}
+.enc-warn{color:var(--warn);cursor:help}
+.enc-detail td{background:var(--soft);display:table-cell}
+.enc-detail td>*+*{margin-top:6px}
+.enc-detail[hidden]{display:none}
+.enc-excerpt{font-style:italic;margin:0}
+.enc-words{display:flex;flex-wrap:wrap;gap:6px}
+.enc-chip{background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:2px 8px;font-size:12px}
+.enc-claude{font-size:12.5px;border-left:3px solid var(--primary);padding-left:8px}
+.enc-foot{font-size:12px}
+
+/* Sandbox: hypothetical results, visibly apart from observed ones */
+.sandbox-card{gap:10px;border:2px dashed var(--warn);border-radius:var(--r,12px);padding:12px;background:color-mix(in srgb,var(--warn) 5%,transparent)}
+.sandbox-banner{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-radius:8px;font-size:13.5px;
+  background:color-mix(in srgb,var(--warn) 18%,transparent);border:1px solid var(--warn)}
+.sandbox-banner svg{width:18px;height:18px;flex:none;color:var(--warn);margin-top:1px}
+.sandbox-banner b{letter-spacing:.02em}
+.sb-table{max-width:420px}
+.sb-table th{font-weight:500}
+.sb-hypo{background:color-mix(in srgb,var(--warn) 10%,transparent)}
+.sb-chart{width:100%;max-width:420px;height:90px;display:block}
+.sb-chart path{fill:none;stroke-width:2}
+.sb-base{stroke:var(--primary)}
+.sb-alt{stroke:var(--warn);stroke-dasharray:5 4}
+.sb-legend{font-size:12px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.sb-key{display:inline-block;width:18px;height:0;border-top:2px solid var(--primary)}
+.sb-key.alt{border-top:2px dashed var(--warn)}
+.sb-list ul{margin:4px 0 0;padding-left:18px;font-size:13px}
+.sandbox-btn{border-style:dashed}

@@ -42,6 +42,8 @@ class EncodedNarrative(BaseModel):
     confidence: Optional[float] = Field(default=None, ge=0, le=1)
     reviewer_notes: Optional[str] = None
     model_notes: Optional[str] = None
+    # Keyword reader only: which words of which list matched, negations, rumour stance, length scale (why the score is what it is).
+    keyword_evidence: Optional[Dict[str, Any]] = None
 
 
 class InoculationEncoding(BaseModel):
