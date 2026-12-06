@@ -84,7 +84,7 @@ const human = value => String(value??'').replace(/_/g,' ');
 const skillName = id => (SKILLS.find(skill=>skill.id===id)||{name:human(id)}).name;
 const newId = () => (crypto.randomUUID ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join(''));
 const finalAdoption = output => output?.trajectory?.at(-1)?.adoption;
-const avatar = () => el('span',{class:'avatar','aria-hidden':'true'},'n',el('span',{text:'·'}));
+const avatar = () => el('span',{class:'avatar','aria-hidden':'true'},icon('logo'));
 
 function headers(extra={}){const h={'Content-Type':'application/json',...extra};if(state.token)h['X-NDIM-Agent-Token']=state.token;return h;}
 async function errorText(response){
@@ -1936,7 +1936,10 @@ function showMe(me){
   if(!me?.signed_in){$('me').hidden=true;return;}
   const initials=me.name.split(/\s+/).map(w=>w[0]).join('').slice(0,2).toUpperCase()||me.email[0].toUpperCase();
   $('me-avatar').textContent=initials;$('me-name').textContent=me.name;$('me-email').textContent=me.email;
-  $('me-logout').href=me.logout_url||'/cdn-cgi/access/logout';$('me').hidden=false;
+  $('me-logout').href=me.logout_url||'/cdn-cgi/access/logout';$('me-menu-email').textContent=me.email;$('me').hidden=false;
+  // Signed in: the access key and the engine status live in the account menu, like Claude's settings.
+  $('me-slot').replaceWith($('access-key'));$('me-menu').append(document.querySelector('.sb-foot .engine'));
+  for(const node of [$('access-key')])node.setAttribute('role','menuitem');
 }
 async function renameMe(){
   $('me-menu').hidden=true;$('me-btn').setAttribute('aria-expanded','false');

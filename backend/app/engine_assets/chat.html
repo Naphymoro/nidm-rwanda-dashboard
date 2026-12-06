@@ -1,7 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,interactive-widget=resizes-content"><title>NDIM · __TITLE__</title>
-<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Lora:ital,wght@0,400;0,500;0,600;1,400&display=swap">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23c96442'/%3E%3Cpath d='M16 16L16 7 M16 16L24.56 13.22 M16 16L21.29 23.28 M16 16L10.71 23.28 M16 16L7.44 13.22' fill='none' stroke='%23fff' stroke-width='1.7' stroke-linecap='round' opacity='.85'/%3E%3Ccircle cx='16' cy='16' r='3.4' fill='%23fff'/%3E%3Ccircle cx='16' cy='7' r='2.3' fill='%23fff'/%3E%3Ccircle cx='24.56' cy='13.22' r='2.3' fill='%23fff'/%3E%3Ccircle cx='10.71' cy='23.28' r='2.3' fill='%23fff'/%3E%3Ccircle cx='21.29' cy='23.28' r='2.3' fill='%23c96442' stroke='%23fff' stroke-width='1.6'/%3E%3Ccircle cx='7.44' cy='13.22' r='2.3' fill='%23c96442' stroke='%23fff' stroke-width='1.6'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/engine/assets/chat.css">
 <script>try{const t=localStorage.getItem('ndim-theme');if(t)document.documentElement.dataset.theme=t;}catch{}</script>
 <script defer src="/engine/assets/chat.js"></script></head>
@@ -38,24 +37,28 @@
 <symbol id="i-key" viewBox="0 0 24 24"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m10.7 12.3 9.8-9.8M17 6l3 3M14.5 8.5l2 2"/></symbol>
 <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
 <symbol id="i-logout" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></symbol>
+<symbol id="i-logo" viewBox="0 0 32 32"><rect width="32" height="32" rx="9" style="fill:var(--accent);stroke:none"/><path d="M16 16L16 7 M16 16L24.56 13.22 M16 16L21.29 23.28 M16 16L10.71 23.28 M16 16L7.44 13.22" style="fill:none;stroke:#fff;stroke-width:1.7;stroke-linecap:round;opacity:.85"/><circle cx="16" cy="16" r="3.4" style="fill:#fff;stroke:none"/><circle cx="16" cy="7" r="2.3" style="fill:#fff;stroke:none"/><circle cx="24.56" cy="13.22" r="2.3" style="fill:#fff;stroke:none"/><circle cx="10.71" cy="23.28" r="2.3" style="fill:#fff;stroke:none"/><circle cx="21.29" cy="23.28" r="2.3" style="fill:var(--accent);stroke:#fff;stroke-width:1.6"/><circle cx="7.44" cy="13.22" r="2.3" style="fill:var(--accent);stroke:#fff;stroke-width:1.6"/></symbol>
 <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></symbol>
 </defs></svg>
 <div class="app" id="app">
 <aside class="sidebar" id="sidebar" aria-label="Chats">
-  <div class="sb-head"><a class="brand" href="/" data-route="studio"><span class="brand-mark">n<span>·</span></span><span>NDIM</span></a><button class="icon-btn" id="collapse" type="button" aria-label="Close sidebar" title="Close sidebar"><svg><use href="#i-panel"/></svg></button></div>
-  <button class="sb-new" id="new-chat" type="button"><svg><use href="#i-plus"/></svg>New chat<kbd>N</kbd></button>
+  <div class="sb-head"><a class="brand" href="/" data-route="studio"><svg class="logo" aria-hidden="true"><use href="#i-logo"/></svg><span>NDIM</span></a><button class="icon-btn" id="collapse" type="button" aria-label="Close sidebar" title="Close sidebar"><svg><use href="#i-panel"/></svg></button></div>
+  <button class="sb-new" id="new-chat" type="button"><span class="sb-new-icon"><svg><use href="#i-plus"/></svg></span>New chat<kbd>N</kbd></button>
+  <nav class="sb-nav" aria-label="Tools">
+    <button type="button" data-open-panel="guide" title="Tutorials and the math"><svg><use href="#i-cap"/></svg>How it works</button>
+    <button type="button" data-open-panel="workbench" title="Experiments and results"><svg><use href="#i-flask"/></svg>Workbench</button>
+    <button type="button" data-open-panel="library" title="Field manual and curriculum"><svg><use href="#i-book"/></svg>Library</button>
+    <button type="button" data-open-panel="learning" title="What NDIM learned from you"><svg><use href="#i-spark"/></svg>Feedback</button>
+    <a href="/validate" title="Validate the note readers"><svg><use href="#i-check"/></svg>Validation workshop</a>
+    <a id="drive-link" href="#" target="_blank" rel="noreferrer" hidden><svg><use href="#i-ext"/></svg>Study files</a>
+  </nav>
   <div class="sb-project"><label class="sb-label" for="workspace">Project</label><div class="sb-row"><select id="workspace"></select><button class="icon-btn" id="new-workspace" type="button" aria-label="New project" title="New project"><svg><use href="#i-plus"/></svg></button></div></div>
+  <div class="sb-label sb-recents">Recents</div>
   <div class="threads" id="threads"><p class="sb-empty">No chats yet.</p></div>
-  <div class="sb-foot">
-    <button type="button" data-open-panel="guide"><svg><use href="#i-cap"/></svg>How it works<small>Tutorials · the math</small></button>
-    <button type="button" data-open-panel="workbench"><svg><use href="#i-flask"/></svg>Workbench</button>
-    <button type="button" data-open-panel="library"><svg><use href="#i-book"/></svg>Library<small>Field manual · curriculum</small></button>
-    <button type="button" data-open-panel="learning"><svg><use href="#i-spark"/></svg>Feedback<small>What NDIM learned from you</small></button>
-    <a href="/validate"><svg><use href="#i-check"/></svg>Validation workshop</a>
-    <a id="drive-link" href="#" target="_blank" rel="noreferrer" hidden><svg><use href="#i-ext"/></svg>Study files<small>Google Drive</small></a>
-    <button type="button" id="access-key" hidden><svg><use href="#i-key"/></svg>Access key<small>Saved · forget</small></button>
+  <div class="sb-foot" id="sb-foot">
     <div class="me anchor" id="me" hidden><button type="button" class="me-btn" id="me-btn" aria-haspopup="menu" aria-expanded="false"><span class="me-avatar" id="me-avatar" aria-hidden="true"></span><span class="me-text"><b id="me-name"></b><small id="me-email"></small></span><svg class="chev"><use href="#i-chev"/></svg></button>
-      <div class="menu me-menu" id="me-menu" role="menu" hidden><button type="button" role="menuitem" id="me-rename"><svg><use href="#i-pencil"/></svg><span>Change your name<small>How NDIM greets you</small></span></button><a role="menuitem" id="me-logout" href="#"><svg><use href="#i-logout"/></svg><span>Log out<small>Sign in again with your email</small></span></a></div></div>
+      <div class="menu me-menu" id="me-menu" role="menu" hidden><div class="me-menu-email" id="me-menu-email"></div><button type="button" role="menuitem" id="me-rename"><svg><use href="#i-pencil"/></svg>Change your name</button><span id="me-slot"></span><a role="menuitem" id="me-logout" href="#"><svg><use href="#i-logout"/></svg>Log out</a></div></div>
+    <button type="button" class="sb-item" id="access-key" hidden><svg><use href="#i-key"/></svg>Forget access key</button>
     <div class="engine"><i class="dot"></i><span id="engine-status">Connecting…</span></div>
   </div>
 </aside>
@@ -63,7 +66,7 @@
 <main class="main empty" id="main">
   <header class="topbar"><button class="icon-btn" id="menu" type="button" aria-label="Open sidebar" title="Open sidebar"><svg><use href="#i-panel"/></svg></button><h1 class="chat-title" id="chat-title">New chat</h1><span class="model-badge" id="model-badge" hidden></span><button class="icon-btn" id="panel-toggle" type="button" aria-label="Open workbench and library" title="Workbench and library" aria-expanded="false"><svg><use href="#i-side"/></svg></button><button class="icon-btn" id="theme-toggle" type="button" aria-label="Toggle light or dark theme" title="Toggle theme"><svg><use href="#i-moon"/></svg></button></header>
   <div class="scroller" id="scroller">
-    <div class="welcome" id="welcome"><div class="welcome-mark" aria-hidden="true">n<span>·</span></div><h2 id="greeting">Hello</h2><p>What would you like to investigate?</p><div id="connect" hidden></div></div>
+    <div class="welcome" id="welcome"><svg class="welcome-mark" aria-hidden="true"><use href="#i-logo"/></svg><h2 id="greeting">Hello</h2><p>What would you like to investigate?</p><div id="connect" hidden></div></div>
     <div class="thread" id="thread" aria-live="polite"></div>
   </div>
   <div class="composer-wrap">
