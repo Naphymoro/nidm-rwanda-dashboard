@@ -220,6 +220,7 @@ function newChat(){
   stopPoll();state.gen++;
   Object.assign(state,{threadId:null,runs:[],messages:[],local:[],evidence:null,lesson:null,pending:null,skill:'auto',streaming:false,busy:false,queuedNotes:[],
     journey:null,journeyProposal:null,recordsProposal:null,journeyError:null,journeyDraft:{}});
+  recReset();
   state.open.clear();state.reviewing.clear();state.panel.runId=null;setStreaming(false);
   render();setURL();closeSidebarOnMobile();$('prompt').focus();
 }
@@ -611,8 +612,8 @@ function stageResult(j,id,current){
     STAGE_MATH[id]?el('button',{type:'button',class:'btn ghost small',onclick:()=>openGuide(STAGE_MATH[id])},icon('cap'),'The math behind this step'):null);
 }
 function nextPart(j){
-  if(!j.records.length)return [evidenceForm()];
-  if(j.records.some(record=>!record.review)||j.next_stage==='repository')return [decisionsForm(j)];
+  if(!j.records.length)return [evidenceForm(),recordingPart(j)];
+  if(j.records.some(record=>!record.review)||j.next_stage==='repository')return [decisionsForm(j),recordingPart(j)];
   const next=j.next_stage, regional=j.stages.find(row=>row.id==='regional');
   const parts=[];
   if(next==='digital')parts.push(observationsForm());
@@ -620,6 +621,7 @@ function nextPart(j){
     el('div',{class:'actions'},el('button',{type:'button',class:'btn primary',disabled:journeyLocked(),onclick:()=>journeyAction(()=>post('/stages/policy',{}),null)},icon('check'),'Approve export'))));
   else if(next){const row=j.stages.find(item=>item.id===next);parts.push(el('div',{class:'actions'},runButton(row,true)));}
   else parts.push(el('p',{class:'muted',text:'All required stages are done.'}));
+  if(next==='encoding')parts.push(recordingPart(j)); // evidence can still be added until the notes are read
   if(regional.status!=='done'&&!['intake','gate','repository','encoding'].includes(next||'')&&j.stages.find(row=>row.id==='encoding').status==='done')
     parts.push(el('div',{class:'actions'},runButton(regional,false,'Run regional analysis (optional)')));
   // Optional after stage 5: Sobol sensitivity analysis (about 11,000 runs), so the researcher chooses it.
@@ -673,6 +675,192 @@ function evidenceForm(){
           return out;});
         journeyAction(()=>post('/records',{records}),null).then(()=>{if(state.journey?.records.length)state.tourRecords=null;});
       }},icon('check'),'Add to journey')));
+}
+// ---------- recordings ----------
+// An interview or focus-group recording becomes evidence only through a transcript the researcher reviewed. NDIM's
+// models cannot hear audio: a speech-to-text engine (backend/app/transcription.py) writes a draft, the researcher
+// corrects it, removes personal details, sets place, period and permission (and an English translation when it is not
+// English), and only then is it added with the journey's evidence endpoint, where the gate and their decision apply.
+// The audio stays in this page's memory until the draft is made; the engine keeps no copy.
+const REC_TYPES = '.mp3,.m4a,.mp4,.wav,.ogg,.oga,.opus,.webm,.flac,.aac,audio/*';
+const REC_LANGUAGES = [['en','English'],['rw','Kinyarwanda'],['fr','French'],['other','Other']];
+function recState(){return state.recording||(state.recording={status:'idle',language:'auto',engine:'auto',confirmSend:false,file:null,engines:undefined,error:null,draft:null,form:{}});}
+function recReset(){const r=state.recording;if(r?.recorder?.state==='recording')r.recorder.stop();clearInterval(r?.timer);if(r?.audioURL)URL.revokeObjectURL(r.audioURL);state.recording=null;}
+async function recLoadStatus(){
+  const r=recState();r.engines=null;
+  try{r.engines=await api('/engine/transcribe/status?language='+encodeURIComponent(r.language),{headers:personalHeaders()});}
+  catch(err){r.engines={available:false,reason:err.message,engines:[]};}
+  rerenderJourney();
+}
+function recEngine(r){
+  const s=r.engines;if(!s?.available)return null;
+  return s.engines.find(e=>e.available&&(r.engine==='auto'||e.id===r.engine))||null;
+}
+function recSet(file){
+  const r=recState(), s=r.engines, mb=file.size/1048576;
+  r.error=null;
+  if(s&&mb>s.max_upload_mb)r.error=`This recording is ${mb.toFixed(1)} MB; this engine takes up to ${s.max_upload_mb} MB. Split or compress it (e.g. MP3 at 64 kbit/s).`;
+  r.file=r.error?null:file;rerenderJourney();
+}
+async function recStartRecording(){
+  const r=recState();r.error=null;
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({audio:true});
+    const type=['audio/webm;codecs=opus','audio/ogg;codecs=opus','audio/mp4'].find(t=>MediaRecorder.isTypeSupported?.(t))||'';
+    const recorder=new MediaRecorder(stream,type?{mimeType:type}:{}), chunks=[];
+    recorder.ondataavailable=e=>{if(e.data.size)chunks.push(e.data);};
+    recorder.onstop=()=>{
+      stream.getTracks().forEach(t=>t.stop());clearInterval(r.timer);
+      if(state.recording!==r)return;
+      const mime=recorder.mimeType||type||'audio/webm', ext=mime.includes('mp4')?'m4a':mime.includes('ogg')?'ogg':'webm';
+      r.recorder=null;recSet(new File(chunks,`recording-${new Date().toISOString().slice(0,16).replace(/[:T]/g,'-')}.${ext}`,{type:mime.split(';')[0]}));
+    };
+    recorder.start(1000);r.recorder=recorder;r.started=Date.now();r.file=null;
+    r.timer=setInterval(()=>{const t=$('rec-timer');if(t){const s=Math.round((Date.now()-r.started)/1000);t.textContent=`Recording… ${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`;}},1000);
+    rerenderJourney();
+  }catch(err){r.error=`The microphone could not be used (${err.message||err.name}). Choose a file instead.`;rerenderJourney();}
+}
+function recTranscribe(){
+  const r=recState(), engine=recEngine(r);
+  if(!r.file||!engine||r.status!=='idle')return;
+  if(engine.sends_audio_to&&!r.confirmSend){r.error=`Confirm that the people recorded agreed to the audio being sent to ${engine.sends_audio_to}.`;rerenderJourney();return;}
+  const form=new FormData();
+  form.append('file',r.file,r.file.name);form.append('language',r.language);form.append('engine',r.engine);
+  form.append('send_confirmed',engine.sends_audio_to&&r.confirmSend?'true':'false');
+  const xhr=new XMLHttpRequest();
+  xhr.open('POST',apiBase+'/engine/transcribe');
+  const extra={...personalHeaders(),...(state.token?{'X-NDIM-Agent-Token':state.token}:{})};
+  Object.entries(extra).forEach(([k,v])=>xhr.setRequestHeader(k,v));
+  r.status='uploading';r.progress=0;r.error=null;rerenderJourney();
+  const paint=()=>{const bar=$('rec-progress'),label=$('rec-progress-label');if(bar)bar.value=r.progress;if(label)label.textContent=r.status==='uploading'?`Sending the recording… ${r.progress}%`:`Transcribing with ${engine.label}… a long recording can take a few minutes.`;};
+  xhr.upload.onprogress=e=>{if(e.lengthComputable){r.progress=Math.round(100*e.loaded/e.total);paint();}};
+  xhr.upload.onload=()=>{r.status='transcribing';r.progress=100;rerenderJourney();};
+  xhr.onerror=()=>{r.status='idle';r.error='The engine could not be reached. Check your connection and try again.';rerenderJourney();};
+  xhr.onload=()=>{
+    let body=null;try{body=JSON.parse(xhr.responseText);}catch{}
+    if(xhr.status>=400||!body){
+      r.status='idle';
+      r.error=typeof body?.detail==='string'?body.detail:Array.isArray(body?.detail)?body.detail.map(d=>d.msg||String(d)).join('; '):`The engine returned ${xhr.status}. Please retry.`;
+      rerenderJourney();return;
+    }
+    r.status='review';r.draft=body;r.translation=null;
+    const own=state.journeyDraft.records?.[0]||{};
+    r.form={text:body.text,language:body.language,source_type:'interview',label:'',admin_unit:own.admin_unit||'',
+      period:own.period||'',consent:'',reviewed_by:'',reviewed:false,translation_en:'',translation_checked_by:''};
+    // The recording stays in this page's memory only, for listening back while correcting; it is dropped on add or discard.
+    r.audioURL=URL.createObjectURL(r.file);
+    rerenderJourney();
+  };
+  xhr.send(form);
+}
+async function recTranslate(){
+  const r=recState(), f=r.form;
+  if(!f.text.trim()){r.error='Correct the transcript first: the translation is made from it.';rerenderJourney();return;}
+  if(!f.consent){r.error='Choose the permission first: it decides whether the text may be sent to Claude.';rerenderJourney();return;}
+  r.error=null;r.translating=true;rerenderJourney();
+  try{
+    const body=await api('/engine/transcribe/translate',{method:'POST',body:JSON.stringify({text:f.text.trim(),source_language:f.language==='en'?'other':f.language,
+      consent:f.consent,topic:state.journey?.topic||'clean_cooking'})});
+    r.translation=body;f.translation_en=body.translation;
+  }catch(err){r.error=err.message;}
+  r.translating=false;rerenderJourney();
+}
+async function recAdd(){
+  const r=recState(), f=r.form, d=r.draft;
+  const need=[[!f.text.trim(),'the transcript'],[!f.label.trim(),'a source label'],[!f.admin_unit.trim(),'the place'],[!f.period.trim(),'the period'],
+    [!f.consent,'the permission'],[!f.reviewed_by.trim(),'who reviewed it'],[!f.reviewed,'your confirmation that you checked the transcript']].filter(([m])=>m).map(([,t])=>t);
+  if(f.language!=='en'&&(!f.translation_en.trim()||!f.translation_checked_by.trim()))need.push('the English translation and who checked it');
+  if(need.length){r.error=`Before adding it, give ${need.join(', ')}.`;rerenderJourney();return;}
+  r.error=null;
+  let built;
+  try{
+    built=await api('/engine/transcribe/record',{method:'POST',body:JSON.stringify({text:f.text.trim(),language:f.language,source_type:f.source_type,label:f.label.trim(),
+      admin_unit:f.admin_unit.trim(),period:f.period.trim(),consent:f.consent,engine:d.engine,model:String(d.model).slice(0,120),audio_sha256:d.audio_sha256,
+      reviewed_by:f.reviewed_by.trim(),transcript_reviewed:true,
+      ...(f.language!=='en'?{translation_en:f.translation_en.trim(),translation_checked_by:f.translation_checked_by.trim(),
+        translation_engine:r.translation?.engine||'human',...(r.translation?{translation_model:String(r.translation.model).slice(0,120)}:{})}:{})})});
+  }catch(err){r.error=err.message;rerenderJourney();return;}
+  const kept=state.journeyDraft.records;
+  await journeyAction(()=>post('/records',{records:[built.record]}),null);
+  if(!state.journeyError){recReset();if(kept)state.journeyDraft.records=kept;rerenderJourney();}
+}
+function recordingPart(j){
+  const r=recState();
+  if(r.engines===undefined)recLoadStatus();
+  const s=r.engines, engine=recEngine(r), busy=r.status==='uploading'||r.status==='transcribing';
+  const body=[el('p',{class:'muted',text:'NDIM cannot listen to audio. A speech-to-text model writes a draft transcript; you correct it, and only then is it added to the journey as evidence, where the gate and your accept or reject decision apply as for any note. The audio is not kept.'})];
+  if(r.error)body.push(callout('error','alert',r.error));
+  if(r.status==='review')body.push(...recReview(r));
+  else if(s===null||s===undefined)body.push(el('p',{class:'muted',text:'Checking which speech-to-text engine is available…'}));
+  else if(!s.available)body.push(callout('warn','alert',s.reason),el('div',{class:'jc-row'},field('Language spoken',(()=>{const sel=el('select',{onchange:e=>{r.language=e.target.value;recLoadStatus();}},
+    [['auto','Detect automatically'],...REC_LANGUAGES].map(([v,t])=>el('option',{value:v,text:t})));sel.value=r.language;return sel;})())));
+  else if(busy)body.push(el('div',{class:'rec-progress',role:'status','aria-live':'polite'},
+    el('progress',{id:'rec-progress',max:'100',value:String(r.progress),'aria-label':'Upload progress',...(r.status==='transcribing'?{value:null}:{})}),
+    el('span',{id:'rec-progress-label',text:r.status==='uploading'?`Sending the recording… ${r.progress}%`:`Transcribing with ${engine?.label||'the engine'}… a long recording can take a few minutes.`})));
+  else{
+    const available=s.engines.filter(e=>e.available);
+    const where=engine?(engine.sends_audio_to?`The audio will be sent to ${engine.sends_audio_to} (${engine.label}, ${engine.model}) and not kept by NDIM.`:`Transcribed on this computer (${engine.label}, ${engine.model}); the audio does not leave it.`):'';
+    const picker=available.length>1?field('Speech-to-text engine',(()=>{const sel=el('select',{onchange:e=>{r.engine=e.target.value;r.confirmSend=false;rerenderJourney();}},
+      [['auto',`Automatic (${available[0].label})`],...available.map(e=>[e.id,e.label+(e.sends_audio_to?` (sends audio to ${e.sends_audio_to})`:' (offline)')])].map(([v,t])=>el('option',{value:v,text:t})));sel.value=r.engine;return sel;})()):null;
+    const input=el('input',{type:'file',accept:REC_TYPES,onchange:e=>{const file=e.target.files[0];if(file)recSet(file);}});
+    const lang=el('select',{onchange:e=>{r.language=e.target.value;r.engine='auto';r.confirmSend=false;recLoadStatus();}},[['auto','Detect automatically'],...REC_LANGUAGES].map(([v,t])=>el('option',{value:v,text:t})));lang.value=r.language;
+    const canRecord=!!(window.MediaRecorder&&navigator.mediaDevices?.getUserMedia);
+    body.push(el('p',{class:'small',text:`${where} Formats: MP3, M4A, WAV, OGG, WebM, FLAC; up to ${s.max_upload_mb} MB${available.some(e=>e.sends_audio_to)?` (${s.remote_max_mb} MB online)`:''}.`}),
+      picker,
+      el('div',{class:'jc-row'},field('Recording file',input,r.file?`Ready: ${r.file.name} (${(r.file.size/1048576).toFixed(1)} MB)`:null),
+        field('Language spoken',lang,'Choose Kinyarwanda for Kinyarwanda recordings: they go to a model trained on Kinyarwanda (plain Whisper does not know it).')),
+      canRecord?el('div',{class:'actions'},r.recorder
+        ?[el('span',{id:'rec-timer',class:'small',role:'status',text:'Recording…'}),el('button',{type:'button',class:'btn',onclick:()=>r.recorder.stop()},icon('stop'),'Stop recording')]
+        :el('button',{type:'button',class:'btn ghost small',onclick:recStartRecording},icon('plus'),'Or record here with the microphone')):null,
+      engine?.sends_audio_to?el('label',{class:'jc-choice'},el('input',{type:'checkbox',checked:r.confirmSend,onchange:e=>{r.confirmSend=e.target.checked;}}),
+        el('span',{text:`The people recorded agreed to this recording being transcribed, and to the audio being sent to ${engine.sends_audio_to} for it.`})):null,
+      el('div',{class:'actions'},el('button',{type:'button',class:'btn primary',disabled:!r.file||!!r.recorder||journeyLocked(),onclick:recTranscribe},icon('file'),'Transcribe a draft')));
+  }
+  return disclosure('more rec-part','journey:recording',r.status!=='idle'||!!r.file,'Add a recording (interview or focus group)',el('div',{class:'review-form'},...body));
+}
+function recTranslatePart(r){
+  const engines=(r.engines?.translation||[]).filter(e=>e.available), t=r.translation;
+  const info=engines.length?`Drafted by ${engines.map(e=>e.label+(e.sends_text_to?` (sends the text to ${e.sends_text_to}, only with research or synthetic permission and no personal-data flag)`:' (offline)')).join(', or else ')}.`
+    :'No machine translation is set up here: type the English yourself.';
+  return el('div',{class:'rec-translate'},
+    el('div',{class:'actions'},el('button',{type:'button',class:'btn',disabled:!engines.length||r.translating||journeyLocked(),onclick:recTranslate},icon(r.translating?'spin':'spark'),
+      r.translating?'Translating…':t?'Draft the translation again':'Draft an English translation'),el('small',{class:'muted',text:info})),
+    t?el('p',{class:'small muted',text:`English draft by ${t.engine_label} (${t.model}). It is a draft: check it sentence by sentence.`}):null,
+    t?el('ul',{class:'rec-warnings'},t.warnings.map(text=>el('li',{},callout('warn','alert',text)))):null);
+}
+function recReview(r){
+  const d=r.draft, f=r.form;
+  const bind=(key,props)=>{const input=el(props.tag||'input',{...props,tag:null,oninput:e=>{f[key]=e.target.value;}});input.value=f[key]??'';return input;};
+  const select=(key,options,rerender)=>{const s=el('select',{onchange:e=>{f[key]=e.target.value;if(rerender)rerenderJourney();}},options.map(([v,t])=>el('option',{value:v,text:t})));s.value=f[key];return s;};
+  const minutes=d.duration_seconds!=null?`${Math.floor(d.duration_seconds/60)} min ${Math.round(d.duration_seconds%60)} s`:'unknown length';
+  const unsure=d.segments.filter(x=>x.low_confidence).length;
+  return [
+    el('b',{text:'Draft transcript: check it against the recording'}),
+    el('ul',{class:'rec-warnings'},d.warnings.map(text=>el('li',{},callout('warn','alert',text)))),
+    r.audioURL?el('audio',{controls:true,preload:'metadata',src:r.audioURL,class:'rec-audio','aria-label':'The recording, to listen back (kept only in this page)'}):null,
+    f.language!=='en'?callout('warn','alert',`Machine transcription and translation of ${f.language==='rw'?'Kinyarwanda':'this language'} can be wrong. A ${f.language==='rw'?'Kinyarwanda':''} speaker must check the transcript against the recording and the English against the transcript before you add it.`.replace('A  speaker','A speaker')):null,
+    el('p',{class:'small muted',text:`${d.engine_label} · ${d.model} · ${minutes} · heard: ${d.detected_language||'unknown'}${d.language_probability!=null?` (${Math.round(d.language_probability*100)}%)`:''} · audio SHA-256 ${d.audio_sha256.slice(0,12)}… · audio not kept`}),
+    d.segments.length?disclosure('more','journey:recording:segments',false,`Timed passages (${d.segments.length}${unsure?`, ${unsure} unsure`:''})`,
+      el('ol',{class:'rec-segments'},d.segments.map(x=>el('li',{class:x.low_confidence?'unsure':null},el('small',{class:'muted',text:`${x.start.toFixed(1)}–${x.end.toFixed(1)} s${x.low_confidence?' · unsure':''} `}),el('span',{text:x.text}))))):null,
+    f.language==='en'?field('Transcript (edit it: correct words, mark speakers, replace names with [name])',bind('text',{tag:'textarea',rows:'8',maxlength:'20000'}))
+      :el('div',{class:'rec-pair'},
+        field(`Transcript in ${f.language==='rw'?'Kinyarwanda':'the original language'} (edit it: correct words, mark speakers, replace names with [name])`,bind('text',{tag:'textarea',rows:'10',maxlength:'20000'})),
+        field('English translation (edit it; a person who reads the language checks it)',bind('translation_en',{tag:'textarea',rows:'10',maxlength:'20000',placeholder:'Type the translation, or draft one below and correct it.'}))),
+    f.language==='en'?null:recTranslatePart(r),
+    el('div',{class:'jc-row'},field('Source label',bind('label',{maxlength:'60',placeholder:'e.g. Interview 3'})),
+      field('Type',select('source_type',[['interview','Interview'],['focus_group','Focus group']])),
+      field('Language of the transcript',select('language',REC_LANGUAGES,true))),
+    el('div',{class:'jc-row'},field('Place',bind('admin_unit',{placeholder:'e.g. Kicukiro / Niboye'})),field('Period',bind('period',{placeholder:'e.g. 2026-Q2'})),
+      field('Permission',select('consent',CONSENTS))),
+    f.language==='en'?null:el('div',{class:'jc-row'},
+      field('Translation checked by',bind('translation_checked_by',{placeholder:'Name of the person who read both texts'}),'Required. Trust, barrier and theme scores read the English; sentiment reads the original.')),
+    el('div',{class:'jc-row'},field('Transcript reviewed by',bind('reviewed_by',{maxlength:'60',placeholder:'Your name or initials'}))),
+    el('label',{class:'jc-choice'},el('input',{type:'checkbox',checked:f.reviewed,onchange:e=>{f.reviewed=e.target.checked;}}),
+      el('span',{text:'I listened to the recording, corrected this transcript and removed personal details.'})),
+    el('p',{class:'small muted',text:'The record\'s source will say it was transcribed from audio by this engine and reviewed by you.'}),
+    el('div',{class:'actions'},
+      el('button',{type:'button',class:'btn',onclick:()=>{recReset();rerenderJourney();}},icon('trash'),'Discard draft'),
+      el('button',{type:'button',class:'btn primary',disabled:journeyLocked(),onclick:recAdd},icon('check'),'Add as evidence'))];
 }
 function decisionsForm(j){
   const d=state.journeyDraft.decisions||(state.journeyDraft.decisions={});

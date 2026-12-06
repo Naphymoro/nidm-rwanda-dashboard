@@ -416,3 +416,14 @@ dl.prov dd{margin:0;overflow-wrap:anywhere}
 .tex-inline .katex{font-size:1em}
 .md .katex-display{margin:6px 0;overflow-x:auto;overflow-y:hidden}
 .md .md-math{display:block}
+/* Add a recording (journey card): progress, the draft's warnings and its timed passages */
+.rec-progress{display:grid;gap:6px;font-size:13px}
+.rec-progress progress{width:100%;height:8px;accent-color:var(--primary)}
+details.more ul.rec-warnings{list-style:none;margin:0;padding:0;display:grid;gap:6px}
+.rec-segments{margin:6px 0 0;padding-left:20px;display:grid;gap:4px;font-size:13px;max-height:240px;overflow:auto}
+.rec-segments li.unsure span{text-decoration:underline wavy var(--warn);text-underline-offset:3px}
+.rec-audio{width:100%}
+.rec-pair{display:grid;grid-template-columns:1fr 1fr;gap:8px 12px}
+@media (max-width:720px){.rec-pair{grid-template-columns:1fr}}
+.rec-translate{display:grid;gap:6px}
+.rec-translate .actions{align-items:center}

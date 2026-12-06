@@ -19,7 +19,7 @@ from . import models
 from .evaluation import evaluate_encoding, evaluate_simulation, EncodingEvaluationRequest, SimulationEvaluationRequest
 from .modelling import model_assumptions, run_digital_twin
 from .pipeline import run_experiment_pipeline
-from .security import cors_options, validate_upload_file
+from .security import access_refusal, cors_options, validate_upload_file
 from .storage import app_paths, diagnostics, ensure_app_dirs, make_full_backup, make_support_bundle, resource_path
 from .validation import VALIDATION_DATASET, evaluate_encoder_against_validation, validation_status
 from .cloud_repository import google_repository_status
@@ -44,6 +44,7 @@ from .research import router as research_router
 from .engine_harness import router as engine_router, harness
 from .journey import router as journey_router
 from .agent import router as agent_router
+from .transcription import router as transcription_router
 from .engine_ui import engine_html, ASSETS
 from . import durable_mirror
 from .sentiment import status as sentiment_status
@@ -90,6 +91,21 @@ app.include_router(research_router)
 app.include_router(engine_router)
 app.include_router(journey_router)
 app.include_router(agent_router)
+app.include_router(transcription_router)
+from .validation_workshop import router as validation_workshop_router  # guests validate the readers (GET /validate)
+app.include_router(validation_workshop_router)
+
+
+@app.middleware("http")
+async def hosted_access_lock(request, call_next):
+    """Hosted engine with an access token: every route that reads or changes field data needs it (security.access_refusal).
+    Added before CORS so a refusal still carries CORS headers and the Studio can show it."""
+    refusal = access_refusal(request.method, request.url.path, request.headers)
+    if refusal:
+        return JSONResponse({"detail": refusal[1]}, status_code=refusal[0],
+                            headers={"WWW-Authenticate": "Bearer"} if refusal[0] == 401 else None)
+    return await call_next(request)
+
 
 app.add_middleware(CORSMiddleware, **cors_options())
 

@@ -42,9 +42,13 @@ NDIM_AI_MODEL = "@cf/zai-org/glm-5.3-flash"
 NDIM_AI_BASE_URL = "https://ndim-engine.couma.workers.dev/__ai/v1"
 NDIM_AI_DAILY_NEURONS = "9000"
 NDIM_AI_VISITOR_MESSAGES = "40"
+# Interview recordings (src/ai.ts transcription, Whisper large v3 turbo, ~47 Neurons an audio minute, counted in the cap above).
+NDIM_AI_DAILY_AUDIO_MINUTES = "60"
+NDIM_AI_VISITOR_RECORDINGS = "10"
 
 # Secrets (set with `npx wrangler secret put NAME`, never in this file):
 #   NDIM_MIRROR_TOKEN  required: shared by the Worker and the engine for the data-folder mirror (any long random string)
 #   NDIM_SYNC_TOKENS   optional: comma-separated access keys for shared answers, one per research team (unset: sharing is off)
-#   NDIM_AI_TOKEN      optional: the engine's key for the research assistant's model (any long random string); unset: no assistant
+#   NDIM_AI_TOKEN      optional: the engine's key for the research assistant's model and for transcribing recordings
+#                      (any long random string); unset: no assistant and no online transcription
 #   DATABASE_URL       optional Postgres connection string (not needed for durability: the D1 mirror keeps the files)

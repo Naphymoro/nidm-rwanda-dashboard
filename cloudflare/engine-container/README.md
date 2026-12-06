@@ -64,6 +64,20 @@ python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")' | npx wran
 npx wrangler deploy
 ```
 
+**Recordings.** The same secret lets the engine transcribe interview recordings: it posts the audio (multipart, like
+OpenAI's `/v1/audio/transcriptions`) to `/__ai/v1/audio/transcriptions`, and the Worker runs Whisper large v3 turbo
+(`@cf/openai/whisper-large-v3-turbo`, base64 audio, `NDIM_AI_WHISPER_MODEL` to change) without storing the audio. Its
+Neurons (about 47 an audio minute) count in the daily cap above; on top, `NDIM_AI_DAILY_AUDIO_MINUTES` (60) caps audio a
+day and `NDIM_AI_VISITOR_RECORDINGS` (10) caps recordings per visitor a day (checked on `/engine/transcribe`). Recordings
+over `NDIM_AI_MAX_AUDIO_MB` (25) are refused. Counted in D1 (`ai_audio_usage`, `ai_audio_visitors`, migration 0003).
+The Worker passes `NDIM_AI_TOKEN` and `NDIM_AI_BASE_URL` to the container for this. Whisper is not used for recordings
+marked Kinyarwanda (it does not know the language); those need the desktop engine's Kinyarwanda model.
+
+```bash
+npx wrangler d1 migrations apply ndim-engine-data --remote   # creates ai_audio_usage and ai_audio_visitors
+npx wrangler deploy
+```
+
 Visitors can also use their own key (OpenRouter, OpenAI, Anthropic or DeepSeek) from AI settings: it stays in their
 browser, is sent with each message, and the engine uses it for that reply only. Those messages are not counted.
 
