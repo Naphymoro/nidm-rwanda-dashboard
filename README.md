@@ -87,13 +87,30 @@ Or without Docker: `cd backend && pip install -r requirements.txt && python -m u
 To use an AI model locally, open AI settings in the Studio (Ollama, LM Studio or an API key), or set
 `NDIM_AGENT_PROVIDER` and the provider's key.
 
+### Claude as NDIM's engine
+
+With an Anthropic key (AI settings → Anthropic, or `ANTHROPIC_API_KEY`), Claude runs the research assistant and can read
+the field notes:
+
+- **Research assistant**: Claude plans, calls the engine's tools, runs the computing stages and explains the math. The
+  researcher's decisions (accept/reject, field observations, approving the export) stay on buttons Claude cannot press.
+- **Who reads the notes (stage 4)**: chosen by the researcher when a journey starts. *Keyword counting* is offline and the
+  default. *Claude reads the notes* sends each accepted record with research or synthetic permission and no
+  personal-data flag to Anthropic's API; the others keep keyword scores, with the reason shown. Claude scores trust,
+  barriers, themes and the inoculation diagnosis, quoting the words it relied on; quotes not found in the note are
+  removed and confidence lowered. The model levers come from the same fixed formulas as the keyword path, and both
+  scores are shown side by side.
+- **Model**: Claude Haiku 5.5 (`claude-haiku-5-5`) by default; set `NDIM_CLAUDE_MODEL` (note reader) or
+  `NDIM_AGENT_MODEL` (assistant) for another Claude model.
+- **Hosted engines** never spend the operator's key on visitors' notes unless `NDIM_CLAUDE_ENCODER_PUBLIC=1`.
+
 ## Tests
 
 Run in the engine image (no local Python setup needed):
 
 ```bash
 docker run --rm -v $PWD:/src -w /src ndim-engine sh -c \
-  'for t in test_encoder test_sensitivity test_model_soundness test_math_guide test_agent test_engine test_journey test_cors test_mirror test_network_model test_research; do python scripts/$t.py; done'
+  'for t in test_claude test_encoder test_sensitivity test_model_soundness test_math_guide test_agent test_engine test_journey test_cors test_mirror test_network_model test_research; do python scripts/$t.py; done'
 ```
 
 The suites cover the journey end to end (all eight sample datasets), model properties (shares stay valid, level rises

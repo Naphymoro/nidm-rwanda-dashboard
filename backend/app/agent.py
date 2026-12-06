@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
+import anthropic
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Query
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
@@ -34,7 +35,7 @@ log = logging.getLogger(__name__)
 router = APIRouter(prefix='/agent', tags=['agent'])
 
 PROVIDERS = {
-    'anthropic': {'protocol': 'anthropic', 'env': 'ANTHROPIC_API_KEY', 'base_url': 'https://api.anthropic.com/v1', 'model': 'claude-opus-5-5'},
+    'anthropic': {'protocol': 'anthropic', 'env': 'ANTHROPIC_API_KEY', 'base_url': 'https://api.anthropic.com/v1', 'model': 'claude-haiku-5-5'},
     'openai': {'protocol': 'openai', 'env': 'OPENAI_API_KEY', 'base_url': 'https://api.openai.com/v1', 'model': 'gpt-4o'},
     'openrouter': {'protocol': 'openai', 'env': 'OPENROUTER_API_KEY', 'base_url': 'https://openrouter.ai/api/v1', 'model': 'openai/gpt-4o'},
     'mistral': {'protocol': 'openai', 'env': 'MISTRAL_API_KEY', 'base_url': 'https://api.mistral.ai/v1', 'model': 'mistral-large-latest'},
@@ -427,8 +428,10 @@ def _anthropic_messages(messages):
         if m['role'] == 'user':
             blocks, role = [{'type': 'text', 'text': m['content']}], 'user'
         elif m['role'] == 'assistant':
-            blocks = ([{'type': 'text', 'text': m['content']}] if m['content'] else []) + \
-                     [{'type': 'tool_use', 'id': c['id'], 'name': c['name'], 'input': c['arguments']} for c in m.get('tool_calls') or []]
+            # A Claude reply is replayed exactly as Claude sent it (reasoning blocks included); others are rebuilt.
+            blocks = list(m['blocks']) if m.get('blocks') else \
+                ([{'type': 'text', 'text': m['content']}] if m['content'] else []) + \
+                [{'type': 'tool_use', 'id': c['id'], 'name': c['name'], 'input': c['arguments']} for c in m.get('tool_calls') or []]
             role = 'assistant'
             if not blocks:
                 continue
@@ -494,30 +497,48 @@ def stream_openai(cfg, system, messages):
     return text, [_parsed_call(c) for _, c in sorted(calls.items())]
 
 
+def _anthropic_client(cfg):
+    # The official SDK; its base URL has no /v1 (NDIM's provider table and saved settings may carry one).
+    base = re.sub(r'/v1/?$', '', cfg['base_url'] or 'https://api.anthropic.com')
+    return anthropic.Anthropic(api_key=cfg['api_key'] or None, base_url=base, max_retries=2,
+                               timeout=anthropic.Timeout(180.0, connect=15.0))
+
+
+ANTHROPIC_HINTS = {401: 'The API key was rejected.', 403: 'The API key is not allowed to use this model.',
+                   404: 'The model was not found.', 429: 'The rate limit or spending limit was reached.'}
+
+
 def stream_anthropic(cfg, system, messages):
-    headers = {'Content-Type': 'application/json', 'x-api-key': cfg['api_key'] or '', 'anthropic-version': '2023-06-01'}
-    # No temperature: current Claude models reject sampling parameters (400).
-    body = {'model': cfg['model'], 'max_tokens': 4096, 'stream': True, 'system': system, 'messages': _anthropic_messages(messages),
-            'tools': [{'name': t['name'], 'description': t['description'], 'input_schema': t['parameters']} for t in TOOLS]}
-    text, blocks = '', {}
-    with httpx.Client(timeout=httpx.Timeout(120, connect=15)) as client:
-        with client.stream('POST', cfg['base_url'] + '/messages', headers=headers, json=body) as response:
-            _raise_for(response, cfg['provider'])
-            for event in _sse_lines(response):
-                kind = event.get('type')
-                if kind == 'content_block_start' and event['content_block']['type'] == 'tool_use':
-                    block = event['content_block']
-                    blocks[event['index']] = {'id': block['id'], 'name': block['name'], 'arguments': ''}
-                elif kind == 'content_block_delta':
-                    delta = event['delta']
-                    if delta.get('type') == 'text_delta':
-                        text += delta['text']
-                        yield delta['text']
-                    elif delta.get('type') == 'input_json_delta' and event['index'] in blocks:
-                        blocks[event['index']]['arguments'] += delta.get('partial_json', '')
-                elif kind == 'error':
-                    raise RuntimeError(f'{cfg["provider"]} error: {event.get("error", {}).get("message", "stream error")}')
-    return text, [_parsed_call(c) for _, c in sorted(blocks.items())]
+    """One Claude turn, streamed. Returns (text, tool calls, the reply's content blocks): the blocks, reasoning
+    included, are sent back unchanged on the next request, which current Claude models need between tool steps."""
+    tools = [{'name': t['name'], 'description': t['description'], 'input_schema': t['parameters']} for t in TOOLS]
+    text = ''
+    try:
+        # No temperature: current Claude models reject sampling parameters. Thinking is adaptive (the default) and
+        # counts toward max_tokens, so leave room. Medium effort suits multistep tool use.
+        with _anthropic_client(cfg).messages.stream(
+                model=cfg['model'], max_tokens=16000, system=system, messages=_anthropic_messages(messages),
+                tools=tools, output_config={'effort': 'medium'}) as stream:
+            for event in stream:
+                if event.type == 'text':
+                    text += event.text
+                    yield event.text
+            final = stream.get_final_message()
+    except anthropic.APIStatusError as err:
+        log.warning('Agent provider anthropic returned %s: %s', err.status_code, str(err)[:400])
+        raise RuntimeError(f'{cfg["provider"]} error {err.status_code}: '
+                           + ANTHROPIC_HINTS.get(err.status_code, 'The provider returned an error.'))
+    except anthropic.APIConnectionError as err:
+        raise RuntimeError(f'Could not reach {cfg["provider"]}: {type(err).__name__}.')
+    if final.stop_reason == 'refusal':
+        raise RuntimeError('Claude declined to answer this request. Rephrase it, or ask about the method rather than '
+                           'the specific content.')
+    calls = [{'id': b.id, 'name': b.name, 'arguments': b.input if isinstance(b.input, dict) else {}}
+             for b in final.content if b.type == 'tool_use']
+    if final.stop_reason == 'max_tokens' and calls:
+        raise RuntimeError('The answer was cut off in the middle of a tool call. Ask again, perhaps in smaller steps.')
+    blocks = [block.model_dump(mode='json', exclude_none=True) for block in final.content]
+    return text, calls, blocks
 
 
 def _parsed_call(call):
@@ -671,7 +692,9 @@ def get_thread(workspace: str, thread_id: str, x_ndim_agent_token: str | None = 
     _authorize(x_ndim_agent_token)
     thread = load_thread(workspace, thread_id)
     # Hidden notes (e.g. "run finished") stay private but mark where the assistant started a new reply.
-    visible = [{'id': m['id'], 'role': 'note', 'at': m['at']} if m.get('hidden') else m for m in thread['messages']]
+    # Claude's raw content blocks (opaque reasoning signatures) are for the next request only, not for the page.
+    visible = [{'id': m['id'], 'role': 'note', 'at': m['at']} if m.get('hidden') else
+               {k: v for k, v in m.items() if k != 'blocks'} for m in thread['messages']]
     return JSONResponse(thread | {'messages': visible}, headers={'Cache-Control': 'no-store'})
 
 
@@ -691,6 +714,7 @@ class JourneyStart(BaseModel):
     country: str = Field(default='Rwanda', min_length=2, max_length=80)
     topic: Literal['clean_cooking', 'vaccines', 'ai_education', 'just_transition'] = Field(
         default='clean_cooking', description='Chooses the word lists added to the keyword encoder (encoding.TOPIC_KEYWORDS).')
+    encoder: Literal['keyword', 'claude'] = 'keyword'
 
 
 class JourneyStage(BaseModel):
@@ -729,7 +753,7 @@ def journey_start(workspace: str, thread_id: str, payload: JourneyStart, x_ndim_
     with _busy_lock:
         if (workspace, thread_id) in _busy:
             raise HTTPException(409, 'The assistant is answering in this chat. Wait for it to finish.')
-    body = journey_chat.start(thread, payload.question, payload.country, payload.topic)
+    body = journey_chat.start(thread, payload.question, payload.country, payload.topic, payload.encoder)
     thread['title'] = thread.get('title') or payload.question[:80]
     save_thread(thread)
     return body
@@ -958,14 +982,14 @@ def chat(payload: ChatRequest, x_ndim_agent_token: str | None = Header(default=N
             yield _event({'type': 'start', 'thread_id': thread['thread_id'], 'provider': cfg['provider'], 'model': cfg['model']})
             for _ in range(MAX_STEPS):
                 system = system_prompt(thread, settings)
-                text, calls = yield from _relay(provider_stream(cfg, system, _history(thread)))
+                text, calls, blocks = _turn((yield from _relay(provider_stream(cfg, system, _history(thread)))))
                 if not text.strip() and not calls:
                     # Reasoning models sometimes spend the whole reply thinking and return nothing; ask once more.
-                    text, calls = yield from _relay(provider_stream(cfg, system, _history(thread)))
+                    text, calls, blocks = _turn((yield from _relay(provider_stream(cfg, system, _history(thread)))))
                 if not text.strip() and not calls:
-                    text = EMPTY_REPLY
+                    text, blocks = EMPTY_REPLY, None
                     yield _event({'type': 'text', 'delta': text})
-                reply = _message('assistant', text, tool_calls=calls or None)
+                reply = _message('assistant', text, tool_calls=calls or None, blocks=blocks or None)
                 if not calls and text:
                     sources = [system, *(m['content'] for m in thread['messages'] if m['role'] in ('tool', 'user'))]
                     if thread.get('journey_id'):  # every stage's numbers, not only the latest one in the prompt
@@ -1003,6 +1027,11 @@ def chat(payload: ChatRequest, x_ndim_agent_token: str | None = Header(default=N
                 _busy.discard(key)
 
     return StreamingResponse(turn(), media_type='text/event-stream', headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
+
+
+def _turn(result):
+    """(text, calls) from OpenAI-style providers, (text, calls, content blocks) from Claude."""
+    return (*result, None) if len(result) == 2 else tuple(result)
 
 
 def _relay(stream):

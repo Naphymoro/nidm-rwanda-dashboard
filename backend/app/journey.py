@@ -23,6 +23,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from . import engine_store as store
+from . import claude_encoder
 from .encoding import encode_rule_based
 from .network_model import (STRATEGIES as SEEDING_STRATEGIES, robustness as network_robustness, robustness_sentences,
                             seeding_comparison, seeding_sentences)
@@ -49,7 +50,7 @@ STAGES = [
      'needs': ['gate'], 'researcher_decision': True},
     {'id': 'encoding', 'number': 4, 'phase': 'Encode', 'title': 'Encoding',
      'does': 'Scores each accepted record for trust, adoption barrier, themes and misinformation risk with the '
-             'English keyword encoder.',
+             'English keyword encoder, or with Claude when the researcher chose it at the start.',
      'needs': ['repository'], 'researcher_decision': False},
     {'id': 'compartmental', 'number': 5, 'phase': 'Model', 'title': 'Compartmental model',
      'does': 'Population-level adoption over time (S, M, T, I, R compartments) from the encoded signals.',
@@ -136,6 +137,9 @@ class JourneyCreate(BaseModel):
     country: str = Field(default='Rwanda', min_length=2, max_length=80)
     topic: Literal['clean_cooking', 'vaccines', 'ai_education', 'just_transition'] = Field(
         default='clean_cooking', description='Chooses the word lists added to the keyword encoder (encoding.TOPIC_KEYWORDS).')
+    encoder: Literal['keyword', 'claude'] = Field(
+        default='keyword', description='Who reads the accepted notes at stage 4: the offline keyword encoder, or Claude '
+                                       '(claude_encoder; the researcher\'s choice, fixed when the journey starts).')
 
 
 class EvidenceRequest(BaseModel):
@@ -373,6 +377,44 @@ def vaccine_curve(base, strength, phase, agent):
     return rows
 
 
+def claude_reading(kept, records, keyword_encoded, keyword_diagnoses, topic):
+    """Stage 4 with the researcher's choice of Claude: Claude's scores where a record may be sent and Claude read it,
+    the keyword scores everywhere else, and both side by side for every record Claude read."""
+    status = claude_encoder.status()
+    sendable, held = [], []
+    for source, record in zip(kept, records):
+        reason = claude_encoder.why_not_sent(source, source.get('gate') or {})
+        if reason:
+            held.append({'record_id': source['record_id'], 'reason': reason})
+        else:
+            sendable.append((source['record_id'], record, source['text'], source.get('translation_en')))
+    if not status['available']:
+        held += [{'record_id': item[0], 'reason': status['reason']} for item in sendable]
+        sendable = []
+    results = claude_encoder.read_all(sendable, topic) if sendable else {}
+    encoded, diagnoses, comparison, invented = list(keyword_encoded), list(keyword_diagnoses), [], 0
+    for index, source in enumerate(kept):
+        result = results.get(source['record_id'])
+        if result is None:
+            continue
+        if isinstance(result, Exception):
+            held.append({'record_id': source['record_id'], 'reason': f'Claude could not read it: {result}'})
+            continue
+        claude_encoded, claude_diagnosis, removed = result
+        invented += len(removed)
+        comparison.append({'record_id': source['record_id'],
+                           'keyword': {'trust': keyword_encoded[index].trust_score, 'barrier': keyword_encoded[index].adoption_barrier_score},
+                           'claude': {'trust': claude_encoded.trust_score, 'barrier': claude_encoded.adoption_barrier_score},
+                           'quotes_removed': removed})
+        encoded[index], diagnoses[index] = claude_encoded, claude_diagnosis
+    read_count = len(comparison)
+    method = (f'Claude ({status["model"]}) read {read_count} of {len(kept)} accepted notes; the rest keep English keyword '
+              'scores. Claude\'s scores are judgements with quoted evidence, not measurements, and need the researcher\'s review.'
+              if read_count else 'English keyword heuristics (Claude read no notes; see claude.held); interpretations, not measurements.')
+    return encoded, diagnoses, {'model': status['model'], 'read': read_count, 'held': held, 'comparison': comparison,
+                                'quotes_removed': invented, 'method': method}
+
+
 def run_stage(journey, stage, req):
     encoded_out = output(journey, 'encoding')
     if stage == 'encoding':
@@ -382,6 +424,9 @@ def run_stage(journey, stage, req):
         encoded = [encode_rule_based(record, EncodingMode.manual, f'journey: deterministic English keyword encoder ({topic} word lists)',
                                      sentiment_text=source['text'], topic=topic) for record, source in zip(records, kept)]
         diagnoses = [diagnose_inoculation_rule_based(record, item) for record, item in zip(records, encoded)]
+        claude = None
+        if journey.get('encoder') == 'claude':
+            encoded, diagnoses, claude = claude_reading(kept, records, encoded, diagnoses, topic)
         return {'encoded': [item.model_dump(mode='json') for item in encoded],
                 'diagnoses': [item.model_dump(mode='json') for item in diagnoses],
                 'mean': {'trust': avg([e.trust_score for e in encoded], None), 'barrier': avg([e.adoption_barrier_score for e in encoded], None),
@@ -390,7 +435,8 @@ def run_stage(journey, stage, req):
                 'inoculation_signal': aggregate_inoculation_parameters(diagnoses),
                 'sentiment': sentiment_summary([source['text'] for source in kept]),
                 'translated': sum(bool(source.get('translation_en')) for source in kept),
-                'method': 'English keyword heuristics; interpretations, not measurements.'}
+                'method': claude['method'] if claude else 'English keyword heuristics; interpretations, not measurements.',
+                **({'claude': claude} if claude else {})}
     if stage == 'compartmental':
         return simulate(ModelMode.compartmental, req.horizon_days, model_params(journey))
     if stage == 'agents':
@@ -554,6 +600,7 @@ def public(journey, full=False):
     rows, next_stage = progress(journey)
     body = {key: journey[key] for key in ('journey_id', 'workspace_id', 'question', 'country', 'created_at', 'updated_at')}
     body['topic'] = journey.get('topic', 'clean_cooking')
+    body['encoder'] = journey.get('encoder', 'keyword')
     body['records'] = [{key: record[key] for key in ('record_id', 'admin_unit', 'source_name', 'source_type', 'period', 'language',
                                                      'consent', 'content_sha256', 'gate', 'review')} | {'excerpt': record['text'][:160]}
                        | ({'translation_excerpt': record['translation_en'][:160], 'translation_checked_by': record['translation_checked_by']}
@@ -588,16 +635,18 @@ def math():
 def stage_guide():
     # Each stage's limits come with it, so ndim-mcp can describe a stage before it runs without its own copy of them.
     return {'stages': [stage | {'limits': STAGE_LIMITS[stage['id']]} for stage in STAGES], 'runnable': list(RUNNABLE), 'intro': INTRO,
+            'claude_encoder': claude_encoder.status(),
             'principles': ['Only records the researcher accepted reach a model.',
                            'Field feedback, evidence decisions and the export need the researcher\'s own words.',
-                           'All scores are keyword heuristics and all curves are illustrative and uncalibrated.']}
+                           'All scores are keyword heuristics, or Claude\'s judgements when the researcher chose Claude, '
+                           'and all curves are illustrative and uncalibrated.']}
 
 
 @router.post('/workspaces/{workspace}/journeys', status_code=201)
 def create(workspace: str, req: JourneyCreate):
     store.folder(workspace)  # 404 for an unknown workspace
     journey = {'journey_id': str(uuid4()), 'workspace_id': workspace, 'question': req.question, 'country': req.country, 'topic': req.topic,
-               'created_at': store.now(), 'records': [], 'stages': {}, 'events': []}
+               'encoder': req.encoder, 'created_at': store.now(), 'records': [], 'stages': {}, 'events': []}
     log(journey, 'created', 'Journey created', code_version=fingerprint())
     save(journey)
     return public(journey)

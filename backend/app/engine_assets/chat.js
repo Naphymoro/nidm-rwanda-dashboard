@@ -511,6 +511,7 @@ function details(run){
 const NOTE = '(Note from the app, not typed by the researcher) ';
 const journeyURL = (path='') => threadURL(state.threadId)+'/journey'+path;
 const CONSENTS = [['','Choose permission…'],['research_use','Permission confirmed for research use'],['synthetic','Synthetic / demo data'],['unconfirmed','Permission not confirmed']];
+const ENCODERS = [['keyword','Keyword counting (offline, nothing leaves this computer)'],['claude','Claude reads the notes']];
 const TOPICS = [['clean_cooking','Clean cooking'],['vaccines','Vaccines'],['ai_education','AI in the classroom'],['just_transition','Just transition']];
 const GATE_LABEL = {eligible:'Passed the gate',review_before_accepting:'Check before accepting',blocked:'Blocked'};
 // Start a journey without the assistant: the card opens in a new chat; the researcher types the question.
@@ -555,7 +556,7 @@ function draftInput(key,props={}){
 }
 function journeyCard(){
   const j=state.journey, card=el('div',{class:'run-card ai-body journey-card',id:'journey-card'});
-  card.append(el('div',{class:'skill-line'},el('span',{class:'skill'},icon('flask'),'NDIM journey'),el('span',{text:j?'13 stages · field notes to policy draft':'proposed, not started'})));
+  card.append(el('div',{class:'skill-line'},el('span',{class:'skill'},icon('flask'),'NDIM journey'),el('span',{text:j?'13 stages · field notes to policy draft'+(j.encoder==='claude'?' · Claude reads the notes':''):'proposed, not started'})));
   if(state.journeyError)card.append(callout('error','alert',state.journeyError));
   // Over the internet a stage takes seconds; say so, so nobody clicks again (every button is disabled meanwhile).
   if(state.journeyBusy)card.append(el('div',{class:'callout'},el('span',{class:'st run'},icon('spin')),el('span',{text:'Working… this can take a few seconds.'})));
@@ -576,13 +577,23 @@ function proposalPart(){
   const area=draftInput('question',{tag:'textarea',rows:'2',maxlength:'1000','aria-label':'Research question',placeholder:'e.g. How might trusted messengers change clean cooking adoption?'});
   if(state.journeyDraft.topic===undefined)state.journeyDraft.topic=p.topic||'clean_cooking';
   const topic=el('select',{'aria-label':'Topic',onchange:e=>{state.journeyDraft.topic=e.target.value;}},TOPICS.map(([v,t])=>el('option',{value:v,text:t})));topic.value=state.journeyDraft.topic;
+  // Who reads the notes at stage 4: the researcher's choice, fixed when the journey starts.
+  const claude=state.journeyGuide?.claude_encoder||{available:false,reason:'Checking whether Claude is set up…'};
+  if(state.journeyDraft.encoder===undefined||(!claude.available&&state.journeyDraft.encoder==='claude'))state.journeyDraft.encoder='keyword';
+  const encoder=el('select',{'aria-label':'Who reads the notes',onchange:e=>{state.journeyDraft.encoder=e.target.value;rerenderJourney();}},
+    ENCODERS.map(([v,t])=>el('option',{value:v,text:v==='claude'?`${t} (${claude.model||'Claude'})`:t,disabled:v==='claude'&&!claude.available})));
+  encoder.value=state.journeyDraft.encoder;
+  const encoderHint=state.journeyDraft.encoder==='claude'
+    ?'Accepted notes with research or synthetic permission and no personal-data flag are sent to Anthropic\'s API; the others keep keyword scores. Claude quotes its evidence and both scores are shown side by side.'
+    :(claude.available?'Nothing is sent anywhere. Choose Claude to have the notes read with understanding instead of word counting.':`Claude is not available: ${claude.reason}`);
   return [el('div',{class:'md',html:markdown(state.journeyGuide?.intro||'')}),
     el('div',{class:'review-form'},field('Your question, as the journey will use it (edit if needed)',area),
       field('Topic',topic,'Adds this topic\'s word lists to the keyword encoder (for example vaccine rumours or device access).'),
+      field('Who reads the notes (stage 4)',encoder,encoderHint),
       el('div',{class:'actions'},el('button',{type:'button',class:'btn primary',disabled:journeyLocked(),onclick:()=>{
         const question=(state.journeyDraft.question||'').trim();
         if(question.length<8){state.journeyError='The question needs at least 8 characters.';rerenderJourney();return;}
-        journeyAction(()=>post('',{question,topic:state.journeyDraft.topic||'clean_cooking'}),'The researcher confirmed the question in the journey card and the journey started. In two sentences, ask for their field notes, pasted in this chat: each story with its place, source and period. When they give them, call propose_journey_records; they set permission in the card.');
+        journeyAction(()=>post('',{question,topic:state.journeyDraft.topic||'clean_cooking',encoder:state.journeyDraft.encoder||'keyword'}),'The researcher confirmed the question in the journey card and the journey started. In two sentences, ask for their field notes, pasted in this chat: each story with its place, source and period. When they give them, call propose_journey_records; they set permission in the card.');
       }},icon('check'),'Confirm question')))];
 }
 function progressPart(j){
@@ -832,7 +843,7 @@ function renderAISettings(){
     const local=()=>{keyRow.hidden=keyNote.hidden=['ollama','lmstudio'].includes(provider.value);};  // local models need no key
     provider.addEventListener('change',local);local();
     box.append(el('label',{},'Provider',provider),keyRow,el('div',{class:'row'},model,el('button',{type:'button',class:'btn primary',onclick:async()=>{
-      try{state.agent=await api('/agent/config',{method:'POST',body:JSON.stringify({provider:provider.value,api_key:key.value.trim()||null,model:model.value.trim()||null})});loadAgent();note.textContent=state.agent.available?'Saved. The assistant is on.':state.agent.reason;render();loadThreads();renderAISettings();}
+      try{state.agent=await api('/agent/config',{method:'POST',body:JSON.stringify({provider:provider.value,api_key:key.value.trim()||null,model:model.value.trim()||null})});loadAgent();state.journeyGuide=null;note.textContent=state.agent.available?'Saved. The assistant is on.':state.agent.reason;render();loadThreads();renderAISettings();}
       catch(err){note.textContent=err.message;}
     }},'Save')),note,keyNote);
   }

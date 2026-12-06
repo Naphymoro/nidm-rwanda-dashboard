@@ -13,7 +13,7 @@ from .encoding import (
     llm_provider_status,
     normalize_provider,
 )
-from .llm_prompts import INOCULATION_DIAGNOSIS_SYSTEM_PROMPT, INOCULATION_DIAGNOSIS_USER_TEMPLATE
+from .llm_prompts import INOCULATION_DIAGNOSIS_SYSTEM_PROMPT, inoculation_prompt
 from .schemas import EncodedNarrative, InoculationEncoding, NarrativeRecord
 
 
@@ -134,6 +134,23 @@ def _make_counter_text(threat_type: str, messenger: str) -> Dict[str, str]:
     }
 
 
+def intervention_parameters(threat: float, misinformation: float, refutability: float, messenger_fit: float,
+                            resilience: float, reactance: float, cultural: float) -> Dict[str, float]:
+    """The model levers from the diagnosis scores (0-1 each). One formula whoever scored the note: the keyword
+    heuristic or Claude supplies the scores, these fixed rules turn them into parameters."""
+    strength = _clamp(0.10 + threat * 0.20 + misinformation * 0.20 + refutability * 0.18 + messenger_fit * 0.14 - reactance * 0.08)
+    return {
+        "inoculation_strength": round(strength, 3),
+        "misinformation_decay": round(_clamp(0.04 + refutability * 0.22 + messenger_fit * 0.12), 3),
+        "resistance_growth": round(_clamp(0.04 + resilience * 0.24 + messenger_fit * 0.10), 3),
+        "trust_shift": round(_clamp(0.01 + messenger_fit * 0.09 + refutability * 0.05), 3),
+        "barrier_shift": round(-_clamp(0.01 + refutability * 0.06 + misinformation * 0.03), 3),
+        "reactance_penalty": round(_clamp(reactance * (0.45 + cultural * 0.35)), 3),
+        "trusted_messenger_fit": round(messenger_fit, 3),
+        "misinformation_risk": round(misinformation, 3),
+    }
+
+
 def diagnose_inoculation_rule_based(
     record: NarrativeRecord,
     encoded: Optional[EncodedNarrative] = None,
@@ -190,14 +207,6 @@ def diagnose_inoculation_rule_based(
     confidence = _clamp(0.30 + 0.10 * encoded_conf + 0.05 * counts["local"] + min(len(text.split()), 160) / 900)
     booster_needed = misinformation_score >= 0.45 or reactance_score >= 0.48 or cultural_score >= 0.55
     counter = _make_counter_text(threat_type, messenger)
-    inoculation_strength = _clamp(
-        0.10
-        + threat_score * 0.20
-        + misinformation_score * 0.20
-        + refutability * 0.18
-        + messenger_fit * 0.14
-        - reactance_score * 0.08
-    )
 
     return InoculationEncoding(
         narrative_id=record.narrative_id,
@@ -230,16 +239,8 @@ def diagnose_inoculation_rule_based(
             "messenger": _first_span(text, ["trusted", "demonstration", "showed", "trained", "health worker", "leader", "neighbour", "neighbor"]),
             "uncertainty": None if confidence > 0.55 else "Narrative is short, ambiguous, or weakly grounded.",
         },
-        intervention_parameters={
-            "inoculation_strength": round(inoculation_strength, 3),
-            "misinformation_decay": round(_clamp(0.04 + refutability * 0.22 + messenger_fit * 0.12), 3),
-            "resistance_growth": round(_clamp(0.04 + resilience * 0.24 + messenger_fit * 0.10), 3),
-            "trust_shift": round(_clamp(0.01 + messenger_fit * 0.09 + refutability * 0.05), 3),
-            "barrier_shift": round(-_clamp(0.01 + refutability * 0.06 + misinformation_score * 0.03), 3),
-            "reactance_penalty": round(_clamp(reactance_score * (0.45 + cultural_score * 0.35)), 3),
-            "trusted_messenger_fit": round(messenger_fit, 3),
-            "misinformation_risk": round(misinformation_score, 3),
-        },
+        intervention_parameters=intervention_parameters(threat_score, misinformation_score, refutability, messenger_fit,
+                                                        resilience, reactance_score, cultural_score),
         model_notes=f"{note}; threat={threat_type}; mechanism={mechanism}; human review required before field use.",
     )
 
@@ -280,7 +281,7 @@ def _messages(record: NarrativeRecord, encoded: Optional[EncodedNarrative]) -> L
         {"role": "system", "content": INOCULATION_DIAGNOSIS_SYSTEM_PROMPT},
         {
             "role": "user",
-            "content": INOCULATION_DIAGNOSIS_USER_TEMPLATE.format(text=record.text, encoding=encoding_payload),
+            "content": inoculation_prompt(record.text, encoding_payload),
         },
     ]
 
@@ -314,20 +315,13 @@ def _diagnose_openai_compatible(
 
 
 def _diagnose_anthropic(record: NarrativeRecord, encoded: Optional[EncodedNarrative], api_key: Optional[str], model: Optional[str]) -> InoculationEncoding:
+    """Claude through the official SDK and the journey's reader; the levers come from intervention_parameters."""
+    from . import claude_encoder
     key = _provider_key("anthropic", api_key)
     if not key:
         return diagnose_inoculation_rule_based(record, encoded, "anthropic key missing; deterministic inoculation fallback")
-    body = {
-        "model": model or PROVIDER_DEFAULTS["anthropic"]["model"],
-        # Current Claude models think before answering and reject temperature (400); low effort keeps this fast.
-        "max_tokens": 16000,
-        "output_config": {"effort": "low"},
-        "system": INOCULATION_DIAGNOSIS_SYSTEM_PROMPT,
-        "messages": [{"role": "user", "content": INOCULATION_DIAGNOSIS_USER_TEMPLATE.format(text=record.text, encoding=json.dumps(encoded.model_dump() if encoded else {}))}],
-    }
-    result = _post_json(PROVIDER_DEFAULTS["anthropic"]["base_url"] or "", body, {"x-api-key": key, "anthropic-version": "2023-06-01"})
-    content = "".join(part.get("text", "") for part in result.get("content", []) if isinstance(part, dict))
-    return _diagnosis_from_data(record, _extract_json(content), "anthropic inoculation diagnosis")
+    _, diagnosis, _ = claude_encoder.read_one(record, key, model)
+    return diagnosis
 
 
 def _diagnose_gemini(
@@ -344,7 +338,7 @@ def _diagnose_gemini(
     root = (base_url or PROVIDER_DEFAULTS["gemini"]["base_url"] or "").rstrip("/")
     url = f"{root}/models/{model_name}:generateContent?key={key}"
     body = {
-        "contents": [{"role": "user", "parts": [{"text": f"{INOCULATION_DIAGNOSIS_SYSTEM_PROMPT}\n\n{INOCULATION_DIAGNOSIS_USER_TEMPLATE.format(text=record.text, encoding=json.dumps(encoded.model_dump() if encoded else {}))}"}]}],
+        "contents": [{"role": "user", "parts": [{"text": f"{INOCULATION_DIAGNOSIS_SYSTEM_PROMPT}\n\n{inoculation_prompt(record.text, json.dumps(encoded.model_dump() if encoded else {}))}"}]}],
         "generationConfig": {"temperature": 0.15},
     }
     result = _post_json(url, body, {})

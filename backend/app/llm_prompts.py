@@ -138,3 +138,13 @@ Allowed misinformation_mechanism examples:
 - technical_misunderstanding
 - none_detected
 """
+
+
+def encoding_prompt(text):
+    """The encoding request for one note. The template holds a JSON example with braces, so it is filled with replace,
+    not str.format (which raised KeyError on every call and sent every provider to the keyword fallback)."""
+    return NARRATIVE_ENCODING_USER_TEMPLATE.replace('{text}', text)
+
+
+def inoculation_prompt(text, encoding):
+    return INOCULATION_DIAGNOSIS_USER_TEMPLATE.replace('{text}', text).replace('{encoding}', encoding)

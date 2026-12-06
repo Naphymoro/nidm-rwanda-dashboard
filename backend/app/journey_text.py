@@ -38,7 +38,8 @@ LIMITS = {
 INTRO = ('**The journey, in six phases**\n\n'
          '1. Evidence: your field notes are stored as given, checked for metadata and personal data, and you accept or '
          'reject each one.\n'
-         '2. Encode: an English keyword heuristic scores trust, barriers and themes.\n'
+         '2. Encode: an English keyword heuristic, or Claude if you chose it when the journey started, scores trust, '
+         'barriers and themes.\n'
          '3. Model: illustrative, uncalibrated adoption curves from those scores.\n'
          '4. Twin: the model re-run from your own field observations, then a signal update and a ranking of actions under '
          'the tool\'s fixed assumptions.\n'
@@ -48,6 +49,20 @@ INTRO = ('**The journey, in six phases**\n\n'
          '- Accepting or rejecting each record (stage 3)\n'
          '- Giving your own field observations for the digital twin (stage 7)\n'
          '- Approving the policy export (stage 13)')
+
+CLAUDE_ENCODING_LIMITS = ('Claude read the accepted notes that had research or synthetic permission and no personal-data '
+                          'flag; the others keep keyword scores. Its scores are judgements with quoted evidence, not '
+                          'measurements of trust or barriers in a community, and they can change from one run to the next. '
+                          'Check the quotes and compare with the keyword scores before relying on them.')
+
+
+def claude_read(journey_or_output):
+    """How many notes Claude read at stage 4 (0 when the keyword encoder did all of them)."""
+    output = journey_or_output
+    if 'stages' in journey_or_output:
+        output = (journey_or_output['stages'].get('encoding') or {}).get('output') or {}
+    return (output.get('claude') or {}).get('read', 0)
+
 
 MODEL_NAMES = {'compartmental': 'compartmental', 'agents': 'agent-based', 'agent_based': 'agent-based', 'hybrid': 'hybrid'}
 
@@ -89,6 +104,11 @@ def curves_sentence(curves):
 
 def stage_sentences(stage, output):
     """Sentences the app shows for a finished stage, word for word."""
+    if stage == 'encoding' and claude_read(output):
+        mean, claude = output['mean'], output['claude']
+        return [f"Claude ({claude['model']}) read {claude['read']} of {len(output['encoded'])} accepted record(s); the rest kept "
+                f"keyword scores. Mean trust {round(mean['trust'], 3)}, mean barrier {round(mean['barrier'], 3)}, mean "
+                f"confidence {round(mean['confidence'], 3)}."]
     if stage == 'encoding':
         mean = output['mean']
         return [f"The keyword heuristic scored the accepted records: mean trust {round(mean['trust'], 3)}, mean barrier "
@@ -156,6 +176,8 @@ def explanation(stage, output, journey):
     Small local models explained stages with numbers and effects no tool produced; these explanations are what the
     card shows instead, and what the assistant's corrections and fine-tuning examples are measured against."""
     outputs = {key: entry['output'] for key, entry in journey['stages'].items()}
+    if stage == 'encoding' and claude_read(output):
+        return claude_explanation(output, journey)
     if stage == 'encoding':
         places = _places(journey)
         rows = [(places.get(e['narrative_id'], 'a record'), e['trust_score'], e['adoption_barrier_score']) for e in output['encoded']]
@@ -267,6 +289,26 @@ def explanation(stage, output, journey):
     return ''
 
 
+def claude_explanation(output, journey):
+    places, claude, mean = _places(journey), output['claude'], output['mean']
+    held = len(claude['held'])
+    text = (f"Claude ({claude['model']}) read {claude['read']} accepted record(s) and scored each for trust, barriers, "
+            'themes and misinformation, quoting the words it relied on.' +
+            (f' {held} record(s) kept their keyword scores ({"; ".join(sorted({h["reason"] for h in claude["held"]}))}).' if held else '') +
+            f" Across all records the average trust score is {_num(mean['trust'])}, barrier {_num(mean['barrier'])}, with "
+            f"confidence {_num(mean['confidence'])}.")
+    gaps = [(places.get(row['record_id'], 'a record'), row) for row in claude['comparison']]
+    if gaps:
+        far = max(gaps, key=lambda g: abs(g[1]['claude']['trust'] - g[1]['keyword']['trust']) + abs(g[1]['claude']['barrier'] - g[1]['keyword']['barrier']))
+        text += (f" Claude and the keyword method disagreed most on {far[0]}: trust {_num(far[1]['claude']['trust'])} against "
+                 f"{_num(far[1]['keyword']['trust'])}, barrier {_num(far[1]['claude']['barrier'])} against "
+                 f"{_num(far[1]['keyword']['barrier'])}. Read that note yourself to see which reading fits.")
+    if claude.get('quotes_removed'):
+        text += (f" {claude['quotes_removed']} quote(s) Claude gave were not in the notes; they were removed and those records' "
+                 'confidence lowered.')
+    return text + ' These are judgements for your review, not measurements of what people think.'
+
+
 def presentation(journey):
     """Everything the app shows as written: the intro, the opening and, per finished stage, its sentences and limits."""
     stages = {}
@@ -275,4 +317,16 @@ def presentation(journey):
         stages[stage] = {'limits': LIMITS[stage],
                          'sentences': stage_sentences(stage, entry['output']) if computed else [],
                          'explanation': explanation(stage, entry['output'], journey) if computed else ''}
+        if claude_read(journey):
+            # Later stages read the encoded scores, which are now Claude's for the notes it read.
+            if stage == 'encoding':
+                stages[stage]['limits'] = CLAUDE_ENCODING_LIMITS
+            else:
+                stages[stage] = {key: _claude_words(value) for key, value in stages[stage].items()}
     return {'intro': INTRO, 'opening': opening(journey), 'stages': stages}
+
+
+def _claude_words(value):
+    if isinstance(value, list):
+        return [_claude_words(item) for item in value]
+    return value.replace('keyword scores', 'encoded scores').replace('keyword themes', 'encoded themes') if isinstance(value, str) else value

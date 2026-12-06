@@ -6,7 +6,7 @@ import urllib.request
 from typing import Any, Dict, Optional
 
 from .schemas import EncodedNarrative, EncodingMode, NarrativeRecord
-from .llm_prompts import NARRATIVE_ENCODING_SYSTEM_PROMPT, NARRATIVE_ENCODING_USER_TEMPLATE
+from .llm_prompts import NARRATIVE_ENCODING_SYSTEM_PROMPT, encoding_prompt
 from .sentiment import METHOD as SENTIMENT_METHOD, classify as classify_sentiment
 
 try:
@@ -20,7 +20,7 @@ PROVIDER_DEFAULTS: Dict[str, Dict[str, Optional[str]]] = {
     "azure-openai": {"env": "AZURE_OPENAI_API_KEY", "model": "gpt-4o-mini", "base_url": "AZURE_OPENAI_ENDPOINT"},
     "openrouter": {"env": "OPENROUTER_API_KEY", "model": "openai/gpt-4o-mini", "base_url": "https://openrouter.ai/api/v1"},
     "mistral": {"env": "MISTRAL_API_KEY", "model": "mistral-small-latest", "base_url": "https://api.mistral.ai/v1"},
-    "anthropic": {"env": "ANTHROPIC_API_KEY", "model": "claude-opus-5-5", "base_url": "https://api.anthropic.com/v1/messages"},
+    "anthropic": {"env": "ANTHROPIC_API_KEY", "model": "claude-haiku-5-5", "base_url": "https://api.anthropic.com/v1/messages"},
     "gemini": {"env": "GEMINI_API_KEY", "model": "gemini-1.5-flash", "base_url": "https://generativelanguage.googleapis.com/v1beta"},
     "ollama": {"env": None, "model": "llama3.1", "base_url": "http://127.0.0.1:11434/api/chat"},
     "lmstudio": {"env": None, "model": "local-model", "base_url": "http://127.0.0.1:1234/v1"},
@@ -307,7 +307,7 @@ def encode_rule_based(
 
 
 def _chat_payload(record: NarrativeRecord) -> list[dict[str, str]]:
-    prompt = NARRATIVE_ENCODING_USER_TEMPLATE.format(text=record.text)
+    prompt = encoding_prompt(record.text)
     return [
         {"role": "system", "content": NARRATIVE_ENCODING_SYSTEM_PROMPT},
         {"role": "user", "content": prompt},
@@ -354,24 +354,12 @@ def _post_json(url: str, body: Dict[str, Any], headers: Dict[str, str]) -> Dict[
 
 
 def _encode_anthropic(record: NarrativeRecord, mode: EncodingMode, api_key: Optional[str], model: Optional[str]) -> EncodedNarrative:
-    key = _provider_key("anthropic", api_key)
-    if not key:
+    """Claude through the official SDK and the journey's reader (structured output, quotes checked against the note)."""
+    from . import claude_encoder  # imported here: claude_encoder imports inoculation, which imports this module
+    if not _provider_key("anthropic", api_key):
         return encode_rule_based(record, mode, "anthropic key missing; deterministic fallback")
-    body = {
-        "model": model or PROVIDER_DEFAULTS["anthropic"]["model"],
-        # Current Claude models think before answering and reject temperature (400); low effort keeps this fast.
-        "max_tokens": 16000,
-        "output_config": {"effort": "low"},
-        "system": NARRATIVE_ENCODING_SYSTEM_PROMPT,
-        "messages": [{"role": "user", "content": NARRATIVE_ENCODING_USER_TEMPLATE.format(text=record.text)}],
-    }
-    result = _post_json(
-        PROVIDER_DEFAULTS["anthropic"]["base_url"] or "",
-        body,
-        {"x-api-key": key, "anthropic-version": "2023-06-01"},
-    )
-    content = "".join(part.get("text", "") for part in result.get("content", []) if isinstance(part, dict))
-    return _encoded_from_data(record, _extract_json(content), mode, "anthropic LLM encoding; credential_source=session_or_environment")
+    encoded, _, _ = claude_encoder.read_one(record, _provider_key("anthropic", api_key), model)
+    return encoded.model_copy(update={"encoding_mode": mode})
 
 
 def _encode_gemini(record: NarrativeRecord, mode: EncodingMode, api_key: Optional[str], model: Optional[str], base_url: Optional[str]) -> EncodedNarrative:
@@ -385,7 +373,7 @@ def _encode_gemini(record: NarrativeRecord, mode: EncodingMode, api_key: Optiona
         "contents": [
             {
                 "role": "user",
-                "parts": [{"text": f"{NARRATIVE_ENCODING_SYSTEM_PROMPT}\n\n{NARRATIVE_ENCODING_USER_TEMPLATE.format(text=record.text)}"}],
+                "parts": [{"text": f"{NARRATIVE_ENCODING_SYSTEM_PROMPT}\n\n{encoding_prompt(record.text)}"}],
             }
         ],
         "generationConfig": {"temperature": 0.2},
