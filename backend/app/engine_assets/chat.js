@@ -2048,6 +2048,8 @@ async function init(){
     $('engine-status').textContent=`Engine connected · ${r.recommended_profile}`;document.body.dataset.engine='online';
     $('capacity').textContent=`This engine: ${r.cpu_available} CPU available, ${r.memory_available_mb===null?'unknown':r.memory_available_mb+' MB'} memory, recommends ${r.recommended_profile}.`;
     suggestions();
+    // The study's Google Drive folder (NDIM_GOOGLE_DRIVE_FOLDER_ID on the engine): a link in the sidebar when one is set.
+    api('/repository/google/status').then(repo=>{if(repo?.drive_url){const a=$('drive-link');a.href=repo.drive_url;a.title=repo.root_name||'Study files on Google Drive';a.hidden=false;}}).catch(()=>{});
     await loadThreads();
     const chat=params.get('chat')||params.get('run');
     const target=chat&&state.threads.find(thread=>thread.id===chat||thread.runs.some(run=>run.run_id===chat));

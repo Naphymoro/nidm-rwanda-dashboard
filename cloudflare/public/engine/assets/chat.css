@@ -499,7 +499,8 @@ details.more ul.rec-warnings{list-style:none;margin:0;padding:0;display:grid;gap
 .suggestions button:hover{border-color:var(--input);background:var(--hover)}
 .suggestions svg{color:var(--accent)}
 body[data-engine=offline] .dot{background:var(--accent)}
-#access-key svg{color:var(--accent)}
+#access-key svg,#drive-link svg{color:var(--accent)}
+.sb-foot a small{margin-left:auto;font-size:11px;color:var(--faint)}
 
 /* Unlock screen for a locked engine */
 body[data-locked] .composer-wrap .composer,body[data-locked] .suggestions,body[data-locked] .disclaimer,body[data-locked] .sb-project,body[data-locked] .sb-new{display:none}
