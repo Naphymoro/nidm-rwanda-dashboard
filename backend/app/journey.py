@@ -200,7 +200,7 @@ class JourneyCreate(BaseModel):
     country: str = Field(default='Rwanda', min_length=2, max_length=80)
     topic: Literal['clean_cooking', 'vaccines', 'ai_education', 'just_transition'] = Field(
         default='clean_cooking', description='Chooses the word lists added to the keyword encoder (encoding.TOPIC_KEYWORDS).')
-    encoder: Literal['keyword', 'claude'] = Field(
+    encoder: Literal['keyword', 'claude', 'human', 'human_ai'] = Field(
         default='keyword', description='Who reads the accepted notes at stage 4: the offline keyword encoder, or Claude '
                                        '(claude_encoder; the researcher\'s choice, fixed when the journey starts).')
 
@@ -565,9 +565,12 @@ def run_stage(journey, stage, req):
         encoded = [encode_rule_based(record, EncodingMode.manual, f'journey: deterministic English keyword encoder ({topic} word lists)',
                                      sentiment_text=source['text'], topic=topic) for record, source in zip(records, kept)]
         diagnoses = [diagnose_inoculation_rule_based(record, item) for record, item in zip(records, encoded)]
-        claude = None
-        if journey.get('encoder') == 'claude':
+        claude = human = None
+        if journey.get('encoder') in ('claude', 'human_ai'):
             encoded, diagnoses, claude = claude_reading(kept, records, encoded, diagnoses, topic)
+        if journey.get('encoder') in ('human', 'human_ai'):  # journey_workflow.py: the researcher's own scores
+            from .journey_workflow import apply_human
+            encoded, human = apply_human(journey, kept, encoded, 'claude' if claude and claude['read'] else 'keyword')
         return {'encoded': [item.model_dump(mode='json') for item in encoded],
                 'diagnoses': [item.model_dump(mode='json') for item in diagnoses],
                 'mean': {'trust': avg([e.trust_score for e in encoded], None), 'barrier': avg([e.adoption_barrier_score for e in encoded], None),
@@ -577,8 +580,8 @@ def run_stage(journey, stage, req):
                 'sentiment': sentiment_summary([source['text'] for source in kept]),
                 **({'claude_sentiment': claude_sentiment(claude)} if claude and claude['read'] else {}),
                 'translated': sum(bool(source.get('translation_en')) for source in kept),
-                'method': claude['method'] if claude else 'English keyword heuristics; interpretations, not measurements.',
-                **({'claude': claude} if claude else {})}
+                'method': human['method'] if human else claude['method'] if claude else 'English keyword heuristics; interpretations, not measurements.',
+                **({'claude': claude} if claude else {}), **({'human': human} if human else {})}
     if stage == 'compartmental':
         return simulate(ModelMode.compartmental, req.horizon_days, model_params(journey))
     if stage == 'agents':

@@ -97,6 +97,8 @@ from .validation_workshop import router as validation_workshop_router  # guests 
 app.include_router(validation_workshop_router)
 from .sandbox import router as sandbox_router  # counterfactual sandbox (POST /engine/sandbox/counterfactual)
 app.include_router(sandbox_router)
+from .journey_workflow import router as journey_workflow_router  # human coding, recipes, repeat runs
+app.include_router(journey_workflow_router)
 
 
 @app.middleware("http")
