@@ -289,20 +289,50 @@ def explanation(stage, output, journey):
     return ''
 
 
+DIFFERENCE = 0.15  # |Claude - keyword| trust or barrier at or above this: the note is named in the explanation
+MAX_NAMED = 8  # notes named one by one before the rest are counted
+
+
+def _gap(row, key):
+    claude, keyword = (row.get('claude') or {}).get(key), (row.get('keyword') or {}).get(key)
+    return round(abs(claude - keyword), 6) if isinstance(claude, (int, float)) and isinstance(keyword, (int, float)) else 0.0
+
+
+def _held_sentence(held, places):
+    """Which notes kept keyword scores, by place, grouped by the reason Claude did not read them."""
+    by_reason = {}
+    for row in held:
+        by_reason.setdefault(row['reason'], []).append(places.get(row['record_id'], 'a record'))
+    parts = '; '.join(f"{', '.join(where)} ({reason})" for reason, where in sorted(by_reason.items()))
+    return f' {len(held)} record(s) kept their keyword scores: {parts}.'
+
+
+def _differences(comparison, places):
+    """Every note where Claude and the keyword method differ by DIFFERENCE or more on trust or barrier, with its place."""
+    far = sorted((row for row in comparison if max(_gap(row, 'trust'), _gap(row, 'barrier')) >= DIFFERENCE),
+                 key=lambda row: -(_gap(row, 'trust') + _gap(row, 'barrier')))
+    if not far:
+        return (f' On all {len(comparison)} note(s) Claude read, its trust and barrier scores are within {DIFFERENCE} of the '
+                'keyword scores.')
+    named = '; '.join(f"{places.get(row['record_id']) or row.get('admin_unit') or 'a record'} (trust {_num(row['claude']['trust'])} against "
+                      f"{_num(row['keyword']['trust'])}, barrier {_num(row['claude']['barrier'])} against "
+                      f"{_num(row['keyword']['barrier'])})" for row in far[:MAX_NAMED])
+    more = f', and {len(far) - MAX_NAMED} more note(s)' if len(far) > MAX_NAMED else ''
+    close = len(comparison) - len(far)
+    return (f' Claude and the keyword method differ by {DIFFERENCE} or more on {len(far)} of the {len(comparison)} note(s) '
+            f"Claude read (Claude's score first): {named}{more}." + (f' On the other {close} they are within {DIFFERENCE}.' if close else '')
+            + ' Read those notes yourself to see which reading fits.')
+
+
 def claude_explanation(output, journey):
     places, claude, mean = _places(journey), output['claude'], output['mean']
-    held = len(claude['held'])
     text = (f"Claude ({claude['model']}) read {claude['read']} accepted record(s) and scored each for trust, barriers, "
             'themes and misinformation, quoting the words it relied on.' +
-            (f' {held} record(s) kept their keyword scores ({"; ".join(sorted({h["reason"] for h in claude["held"]}))}).' if held else '') +
+            (_held_sentence(claude['held'], places) if claude['held'] else '') +
             f" Across all records the average trust score is {_num(mean['trust'])}, barrier {_num(mean['barrier'])}, with "
             f"confidence {_num(mean['confidence'])}.")
-    gaps = [(places.get(row['record_id'], 'a record'), row) for row in claude['comparison']]
-    if gaps:
-        far = max(gaps, key=lambda g: abs(g[1]['claude']['trust'] - g[1]['keyword']['trust']) + abs(g[1]['claude']['barrier'] - g[1]['keyword']['barrier']))
-        text += (f" Claude and the keyword method disagreed most on {far[0]}: trust {_num(far[1]['claude']['trust'])} against "
-                 f"{_num(far[1]['keyword']['trust'])}, barrier {_num(far[1]['claude']['barrier'])} against "
-                 f"{_num(far[1]['keyword']['barrier'])}. Read that note yourself to see which reading fits.")
+    if claude['comparison']:
+        text += _differences(claude['comparison'], places)
     if claude.get('quotes_removed'):
         text += (f" {claude['quotes_removed']} quote(s) Claude gave were not in the notes; they were removed and those records' "
                  'confidence lowered.')

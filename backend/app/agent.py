@@ -422,16 +422,27 @@ def _openai_messages(system, messages):
     return out
 
 
+REASONING_BLOCKS = ('thinking', 'redacted_thinking')
+
+
 def _anthropic_messages(messages):
+    # Reasoning blocks are signed against the request they came from, system prompt included, and that prompt carries
+    # live state (journey, library recall) that changes between turns. So only the current turn's reasoning, after
+    # the latest user message, is replayed (Claude needs it between tool steps); earlier turns keep text and tool_use.
+    current = max((i for i, m in enumerate(messages) if m['role'] == 'user'), default=0)
     out = []
-    for m in messages:
+    for i, m in enumerate(messages):
         if m['role'] == 'user':
             blocks, role = [{'type': 'text', 'text': m['content']}], 'user'
         elif m['role'] == 'assistant':
-            # A Claude reply is replayed exactly as Claude sent it (reasoning blocks included); others are rebuilt.
-            blocks = list(m['blocks']) if m.get('blocks') else \
-                ([{'type': 'text', 'text': m['content']}] if m['content'] else []) + \
-                [{'type': 'tool_use', 'id': c['id'], 'name': c['name'], 'input': c['arguments']} for c in m.get('tool_calls') or []]
+            # A Claude reply of this turn is replayed exactly as Claude sent it (reasoning blocks included); earlier
+            # Claude replies lose their reasoning; others are rebuilt.
+            blocks = list(m['blocks']) if m.get('blocks') else []
+            if i < current:
+                blocks = [b for b in blocks if b.get('type') not in REASONING_BLOCKS]
+            if not blocks:
+                blocks = ([{'type': 'text', 'text': m['content']}] if m['content'] else []) + \
+                    [{'type': 'tool_use', 'id': c['id'], 'name': c['name'], 'input': c['arguments']} for c in m.get('tool_calls') or []]
             role = 'assistant'
             if not blocks:
                 continue
@@ -980,8 +991,13 @@ def chat(payload: ChatRequest, x_ndim_agent_token: str | None = Header(default=N
     def turn():
         try:
             yield _event({'type': 'start', 'thread_id': thread['thread_id'], 'provider': cfg['provider'], 'model': cfg['model']})
-            for _ in range(MAX_STEPS):
-                system = system_prompt(thread, settings)
+            # Claude: one system prompt for the whole turn. Its reasoning blocks are bound to the system prompt they
+            # were made under and are replayed between tool steps, while tools change the state the prompt describes
+            # (the API answers 400 otherwise). Other providers keep seeing the live state at every step.
+            system = system_prompt(thread, settings)
+            for step in range(MAX_STEPS):
+                if step and cfg['protocol'] != 'anthropic':
+                    system = system_prompt(thread, settings)
                 text, calls, blocks = _turn((yield from _relay(provider_stream(cfg, system, _history(thread)))))
                 if not text.strip() and not calls:
                     # Reasoning models sometimes spend the whole reply thinking and return nothing; ask once more.
@@ -992,6 +1008,8 @@ def chat(payload: ChatRequest, x_ndim_agent_token: str | None = Header(default=N
                 reply = _message('assistant', text, tool_calls=calls or None, blocks=blocks or None)
                 if not calls and text:
                     sources = [system, *(m['content'] for m in thread['messages'] if m['role'] in ('tool', 'user'))]
+                    if cfg['protocol'] == 'anthropic':  # the turn's prompt may predate this turn's tools: add the state now
+                        sources.append(system_prompt(thread, settings))
                     if thread.get('journey_id'):  # every stage's numbers, not only the latest one in the prompt
                         try:
                             sources.append(json.dumps(journey_chat.all_facts(engine_journey.get(thread['workspace_id'], thread['journey_id'], full=True))))

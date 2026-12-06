@@ -171,7 +171,17 @@ class JourneyEncoderTests(unittest.TestCase):
         self.assertEqual(out['diagnoses'][0]['diagnosis_mode'], 'claude')
         self.assertEqual(out['encoded'][0]['trust_score'], 0.7)
         comparison = out['claude']['comparison'][0]
-        self.assertEqual(comparison['claude'], {'trust': 0.7, 'barrier': 0.65})
+        self.assertEqual(comparison['claude'], {'trust': 0.7, 'barrier': 0.65, 'sentiment': 0.2, 'confidence': 0.8,
+                                                'themes': ['affordability', 'trust']})
+        self.assertEqual(comparison['admin_unit'], 'Kicukiro / Niboye')
+        self.assertEqual(set(comparison['keyword']), {'trust', 'barrier', 'sentiment', 'confidence', 'themes'})
+        # Claude's sentiment sits beside the keyword/classifier summary, which keeps its shape.
+        self.assertIn('counts', out['sentiment'])
+        self.assertEqual(out['claude_sentiment']['mean'], 0.2)
+        self.assertEqual(out['claude_sentiment']['per_note'], [{'record_id': comparison['record_id'],
+                                                                'admin_unit': 'Kicukiro / Niboye', 'sentiment': 0.2}])
+        self.assertIn("Claude's judgement", out['claude_sentiment']['method'])
+        self.assertTrue(out['claude']['repeatable'].startswith('approximately'))
         self.assertIn('Claude (claude-haiku-5-5) read 1 of 3', out['method'])
         shown = body['presentation']['stages']['encoding']
         self.assertIn('Claude (claude-haiku-5-5) read 1 of 3', shown['sentences'][0])
@@ -181,6 +191,26 @@ class JourneyEncoderTests(unittest.TestCase):
         later = self.client.post(f'{base}/stages/compartmental', json={}).json()['presentation']['stages']['compartmental']
         self.assertNotIn('keyword scores', later['limits'])
         self.assertIn('encoded scores', later['limits'])
+
+    def test_inoculation_drafts_from_claude_read_cleanly(self):
+        base, _ = self.journey('claude')
+        answer = reading(trusted_messenger='local health worker', misinformation_risk=0.9,
+                         counter_narrative='taste it yourself at the next demonstration; for human review, never posted.')
+        with patch.dict(os.environ, {'ANTHROPIC_API_KEY': 'sk-test'}), \
+                patch.object(claude_encoder, '_client', return_value=ScriptedClient(lambda kwargs: answer)):
+            self.encode(base)
+        for stage in ('compartmental', 'agents'):
+            self.assertEqual(self.client.post(f'{base}/stages/{stage}', json={}).status_code, 200)
+        self.assertEqual(self.client.post(f'{base}/stages/digital', json={'observed_adoption': 0.2, 'trust_shift': 0, 'barrier_shift': 0,
+                                          'approval_statement': 'Teaching numbers for a test.'}).status_code, 200)
+        for stage in ('bayes', 'rl', 'graph'):
+            self.assertEqual(self.client.post(f'{base}/stages/{stage}', json={}).status_code, 200)
+        response = self.client.post(f'{base}/stages/inoculation', json={})
+        self.assertEqual(response.status_code, 200, response.text)
+        drafts = {d['type']: d['text'] for d in response.json()['output']['drafts']}
+        self.assertIn('Local health worker can show', drafts['pre-bunk'])
+        self.assertTrue(drafts['counter-feed'].startswith('Taste it yourself at the next demonstration.'))
+        self.assertNotIn('human review', ' '.join(drafts.values()))
 
     def test_claude_failure_falls_back_per_record_with_the_reason(self):
         base, _ = self.journey('claude')
@@ -210,6 +240,75 @@ class JourneyEncoderTests(unittest.TestCase):
             guide = self.client.get('/engine/journey/stages').json()
         self.assertTrue(guide['claude_encoder']['available'])
         self.assertNotIn('sk-secret-value', json.dumps(guide))
+
+
+class ClaudeReadingFixTests(unittest.TestCase):
+    """Fixes from a live read of sample notes: messenger default, punctuation, model name, drafts, errors."""
+    def test_missing_messenger_uses_the_rule_based_fit_not_claudes(self):
+        record = note(NOTE_A)
+        encoded, diagnosis, _ = claude_encoder.to_engine(reading(trusted_messenger='  ', trusted_messenger_fit=0.0), record, NOTE_A, None)
+        rule = diagnose_inoculation_rule_based(record, encoded)
+        self.assertEqual(diagnosis.trusted_messenger, 'local peer demonstrator')
+        self.assertEqual(diagnosis.trusted_messenger_fit_score, rule.trusted_messenger_fit_score)
+        self.assertGreater(diagnosis.trusted_messenger_fit_score, 0)
+        self.assertEqual(diagnosis.intervention_parameters['trusted_messenger_fit'], rule.trusted_messenger_fit_score)
+        self.assertIn('named no trusted messenger', diagnosis.evidence_spans['uncertainty'])
+        self.assertIn('named no trusted messenger', diagnosis.model_notes)
+        # A named messenger keeps Claude's own fit.
+        _, named, _ = claude_encoder.to_engine(reading(trusted_messenger_fit=0.0), record, NOTE_A, None)
+        self.assertEqual(named.trusted_messenger_fit_score, 0.0)
+
+    def test_uncertainty_is_not_double_punctuated(self):
+        for reason in ('Translation unclear.', 'Translation unclear', 'Mixed views?'):
+            encoded, diagnosis, _ = claude_encoder.to_engine(reading(uncertainty_reason=reason), note(NOTE_A), NOTE_A, None)
+            self.assertNotIn('..', encoded.model_notes)
+            self.assertNotIn('?.', encoded.model_notes)
+            self.assertIn('Uncertainty: ' + reason.rstrip('.'), encoded.model_notes)
+
+    def test_notes_name_the_model_actually_used(self):
+        fake = ScriptedClient(lambda kwargs: reading())
+        with patch.object(claude_encoder, '_client', return_value=fake):
+            encoded, diagnosis, _ = claude_encoder.read_one(note(NOTE_A), 'sk-test', 'claude-sonnet-5-5')
+        self.assertEqual(fake.sent[0]['model'], 'claude-sonnet-5-5')
+        self.assertIn('Claude (claude-sonnet-5-5)', encoded.model_notes)
+        self.assertIn('Claude (claude-sonnet-5-5)', diagnosis.model_notes)
+        self.assertNotIn('haiku', encoded.model_notes)
+
+    def test_no_sampling_parameters_are_sent(self):
+        fake = ScriptedClient(lambda kwargs: reading())
+        claude_encoder.read(fake, note(NOTE_A), 'clean_cooking')
+        self.assertNotIn('temperature', fake.sent[0], 'the API rejects temperature on current models')
+        self.assertNotIn('thinking', fake.sent[0])
+
+    def test_drafts_drop_review_wording_and_start_with_a_capital(self):
+        _, diagnosis, _ = claude_encoder.to_engine(reading(
+            counter_narrative='Draft: local health worker can show the stove (for human review, never posted).',
+            refutational_preemption='improved stoves make less smoke; for human review.'), note(NOTE_A), NOTE_A, None)
+        self.assertEqual(diagnosis.counter_narrative, 'Local health worker can show the stove.')
+        self.assertEqual(diagnosis.refutational_preemption, 'Improved stoves make less smoke.')
+        self.assertNotIn('review', claude_encoder.Reading.model_json_schema()['properties']['counter_narrative']['description'])
+        self.assertEqual(claude_encoder.clean_draft('Review the costs for yourself.'), 'Review the costs for yourself.')
+
+    def test_empty_draft_with_booster_needed_falls_back_to_rule_based(self):
+        record = note(NOTE_A)
+        _, diagnosis, _ = claude_encoder.to_engine(reading(counter_narrative='', booster_needed=True), record, NOTE_A, None)
+        self.assertTrue(diagnosis.counter_narrative)
+        self.assertTrue(diagnosis.booster_strategy)
+        self.assertIn('counter_narrative', diagnosis.evidence_spans['rule_based_drafts'])
+        self.assertIn('rule-based draft', diagnosis.model_notes)
+        _, quiet, _ = claude_encoder.to_engine(reading(counter_narrative='', booster_needed=False), record, NOTE_A, None)
+        self.assertEqual((quiet.counter_narrative, quiet.evidence_spans['rule_based_drafts']), ('', None))
+
+    def test_unexpected_errors_and_stop_reasons_become_per_record_fallbacks(self):
+        def boom(kwargs):
+            raise RuntimeError('bug')
+        items = [('r1', note(NOTE_A), NOTE_A, None)]
+        result = claude_encoder.read_all(items, 'clean_cooking', client=ScriptedClient(boom))
+        self.assertIsInstance(result['r1'], claude_encoder.ClaudeUnavailable)
+        for stop, message in (('refusal', 'declined'), ('max_tokens', 'cut off')):
+            client = SimpleNamespace(messages=SimpleNamespace(parse=lambda **kw: SimpleNamespace(stop_reason=stop, parsed_output=None)))
+            with self.assertRaisesRegex(claude_encoder.ClaudeUnavailable, message):
+                claude_encoder.read(client, note(NOTE_A), 'clean_cooking')
 
 
 class FakeStream:
@@ -291,6 +390,135 @@ class AssistantStreamTests(unittest.TestCase):
             body = client.get(f'/agent/workspaces/{ws}/threads/abcdef12-0000').json()
         self.assertNotIn('blocks', body['messages'][-1])
         self.assertNotIn('signature', json.dumps(body))
+
+    def test_earlier_turns_drop_reasoning_and_keep_tool_pairs(self):
+        history = [{'role': 'user', 'content': 'first'},
+                   {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'toolu_a', 'name': 'list_runs', 'arguments': {}}],
+                    'blocks': [{'type': 'thinking', 'thinking': '', 'signature': 'old-1'},
+                               {'type': 'tool_use', 'id': 'toolu_a', 'name': 'list_runs', 'input': {}}]},
+                   {'role': 'tool', 'tool_call_id': 'toolu_a', 'content': '{}'},
+                   {'role': 'assistant', 'content': 'Done.', 'blocks': [{'type': 'redacted_thinking', 'data': 'xyz'},
+                                                                         {'type': 'text', 'text': 'Done.'}]},
+                   # Only reasoning left after stripping: the stored plain text stands in for it.
+                   {'role': 'user', 'content': 'second'},
+                   {'role': 'assistant', 'content': 'Short.', 'blocks': [{'type': 'thinking', 'thinking': '', 'signature': 'old-2'}]},
+                   {'role': 'user', 'content': 'third', 'hidden': True},
+                   {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'toolu_b', 'name': 'list_runs', 'arguments': {}}],
+                    'blocks': [{'type': 'thinking', 'thinking': '', 'signature': 'new-1'},
+                               {'type': 'tool_use', 'id': 'toolu_b', 'name': 'list_runs', 'input': {}}]},
+                   {'role': 'tool', 'tool_call_id': 'toolu_b', 'content': '{}'}]
+        converted = agent._anthropic_messages(history)
+        sent = json.dumps(converted)
+        for gone in ('old-1', 'old-2', 'redacted_thinking'):
+            self.assertNotIn(gone, sent)
+        self.assertEqual(converted[1]['content'], [{'type': 'tool_use', 'id': 'toolu_a', 'name': 'list_runs', 'input': {}}])
+        self.assertEqual(converted[2]['content'][0], {'type': 'tool_result', 'tool_use_id': 'toolu_a', 'content': '{}'})
+        self.assertEqual(converted[3]['content'], [{'type': 'text', 'text': 'Done.'}])
+        self.assertEqual(converted[5]['content'], [{'type': 'text', 'text': 'Short.'}])
+        self.assertEqual(converted[-2]['content'], history[-2]['blocks'], 'the current turn is replayed unchanged')
+        assert_valid_claude_messages(self, converted)
+        # OpenAI-style providers never had blocks and are unaffected.
+        self.assertEqual(agent._openai_messages('s', history)[2]['tool_calls'][0]['id'], 'toolu_a')
+
+    def test_tool_steps_share_one_system_prompt_and_old_reasoning_is_not_replayed(self):
+        """Two chat turns through the real tool loop against a fake Claude that, like the API, rejects a replayed
+        reasoning block whose system prompt differs from the one it was made with."""
+        fake = SignatureCheckingClaude(self, [
+            # Turn 1: propose_journey changes the thread (and so the live system prompt), then a second tool step.
+            ([block(type='thinking', thinking='', signature='t1-s1'),
+              block(type='tool_use', id='toolu_1', name='propose_journey', input={'question': 'How might trusted messengers change adoption?'})], 'tool_use'),
+            ([block(type='thinking', thinking='', signature='t1-s2'),
+              block(type='tool_use', id='toolu_2', name='list_runs', input={'limit': 3})], 'tool_use'),
+            ([block(type='thinking', thinking='', signature='t1-s3'), block(type='text', text='Check the card.')], 'end_turn'),
+            # Turn 2: one tool step and an answer.
+            ([block(type='thinking', thinking='', signature='t2-s1'),
+              block(type='tool_use', id='toolu_3', name='list_lessons', input={})], 'tool_use'),
+            ([block(type='text', text='Here are the labs.')], 'end_turn'),
+        ])
+        cfg = dict(self.CFG, available=True)
+        client = TestClient(app)
+        with client, patch.object(agent, 'resolve', return_value=cfg), patch.object(agent, '_anthropic_client', return_value=fake):
+            ws = client.post('/workspaces', json={'name': 'Signature test'}).json()['workspace_id']
+            thread_id = 'abcdef12-1111'
+
+            def turn(message):
+                response = client.post('/agent/chat', json={'workspace_id': ws, 'thread_id': thread_id, 'message': message})
+                self.assertEqual(response.status_code, 200, response.text)
+                stream = [json.loads(line[5:]) for line in response.text.splitlines() if line.startswith('data:')]
+                self.assertEqual([e for e in stream if e['type'] == 'error'], [])
+                self.assertEqual(stream[-1]['type'], 'done')
+            turn('I want to study trusted messengers for clean cooking.')
+            first = list(fake.sent)
+            self.assertEqual(len(first), 3)
+            self.assertIsNotNone(agent.load_thread(ws, thread_id).get('journey_proposal'), 'the tool changed the thread')
+            self.assertNotIn('A journey is proposed', first[0]['system'])
+            self.assertEqual({s['system'] for s in first}, {first[0]['system']}, 'one system prompt for every step of a turn')
+            # The current turn's reasoning is replayed unchanged between its tool steps.
+            self.assertEqual(first[2]['messages'][1]['content'][0], {'type': 'thinking', 'thinking': '', 'signature': 't1-s1'})
+            self.assertEqual(first[2]['messages'][3]['content'][0], {'type': 'thinking', 'thinking': '', 'signature': 't1-s2'})
+
+            turn('Which guided labs are there?')
+            second = fake.sent[3:]
+            self.assertEqual(len(second), 2)
+            self.assertIn('A journey is proposed', second[0]['system'], 'a new turn sees the new state')
+            self.assertEqual(second[0]['system'], second[1]['system'])
+            for request in second:
+                sent = json.dumps(request['messages'])
+                for old in ('t1-s1', 't1-s2', 't1-s3'):
+                    self.assertNotIn(old, sent)
+            self.assertIn('t2-s1', json.dumps(second[1]['messages']))
+            replayed = second[1]['messages']
+            self.assertIn({'type': 'tool_use', 'id': 'toolu_1', 'name': 'propose_journey',
+                           'input': {'question': 'How might trusted messengers change adoption?'}}, replayed[1]['content'])
+            self.assertIn({'type': 'text', 'text': 'Check the card.'}, json.loads(json.dumps(replayed))[5]['content'])
+            for request in fake.sent:
+                assert_valid_claude_messages(self, request['messages'])
+
+
+def assert_valid_claude_messages(test, messages):
+    """Roles alternate from a user message, and every tool_use is answered by a tool_result in the next message."""
+    test.assertEqual(messages[0]['role'], 'user')
+    for before, after in zip(messages, messages[1:]):
+        test.assertNotEqual(before['role'], after['role'])
+    for i, m in enumerate(messages):
+        test.assertTrue(m['content'], f'message {i} is empty')
+        uses = [b['id'] for b in m['content'] if b['type'] == 'tool_use']
+        if uses:
+            test.assertEqual(m['role'], 'assistant')
+            test.assertLess(i + 1, len(messages), 'a tool_use needs its tool_result')
+            results = [b['tool_use_id'] for b in messages[i + 1]['content'] if b['type'] == 'tool_result']
+            test.assertEqual(sorted(uses), sorted(results))
+        if m['role'] == 'user' and i:
+            results = [b['tool_use_id'] for b in m['content'] if b['type'] == 'tool_result']
+            earlier = [b['id'] for b in messages[i - 1]['content'] if b['type'] == 'tool_use']
+            test.assertEqual(sorted(results), sorted(earlier) if results else [])
+
+
+class SignatureCheckingClaude:
+    """A scripted anthropic.Anthropic for the assistant's tool loop. Like the real API, it answers 400 when a replayed
+    thinking block was created under a different system prompt."""
+    def __init__(self, test, replies):
+        self.test, self.replies, self.sent, self.made_with = test, list(replies), [], {}
+        self.messages = SimpleNamespace(stream=self.stream)
+
+    def stream(self, **kwargs):
+        import anthropic
+        import httpx
+        self.sent.append(json.loads(json.dumps({'system': kwargs['system'], 'messages': kwargs['messages']})))
+        for m in kwargs['messages']:
+            for b in m['content']:
+                if b.get('type') in ('thinking', 'redacted_thinking') and self.made_with.get(b.get('signature')) != kwargs['system']:
+                    response = httpx.Response(400, request=httpx.Request('POST', 'https://api.anthropic.com/v1/messages'))
+                    raise anthropic.BadRequestError(
+                        "messages.1.content.0: Invalid 'signature' in 'thinking' block. The block is bound to a different "
+                        "conversation. The 'system' prompt differs from the one this block was created with.",
+                        response=response, body=None)
+        content, stop = self.replies.pop(0)
+        for b in content:
+            if b.type == 'thinking':
+                self.made_with[b.signature] = kwargs['system']
+        events = [SimpleNamespace(type='text', text=b.text) for b in content if b.type == 'text']
+        return FakeStream(events, SimpleNamespace(stop_reason=stop, content=content))
 
 
 if __name__ == '__main__':

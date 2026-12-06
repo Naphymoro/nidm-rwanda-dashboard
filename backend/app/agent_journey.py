@@ -11,9 +11,11 @@ here the model only proposes and explains:
 - The engine owns the key sentences and limits (journey_text); the card shows them as written and the model is told
   not to restate them.
 """
+import json
+
 from fastapi import HTTPException
 
-from . import journey as engine_journey
+from . import claude_encoder, journey as engine_journey
 from .journey import BY_ID, JourneyCreate, StageRequest
 
 # Stages the model may run when the researcher says to continue: they compute, nobody decides anything in them.
@@ -102,13 +104,93 @@ def _final(output):
     return round(trajectory[-1]['adoption'], 4) if trajectory else None
 
 
-def facts(stage, output):
-    """The engine's own numbers and labels for a finished stage, so the model has something true to explain."""
+def _round(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return value
+    return round(value, 3)
+
+
+def _scores(scores):
+    """A reader's scores as given (trust and barrier, and whatever else the comparison carries), rounded."""
+    return {key: [_round(v) for v in value] if isinstance(value, list) else _round(value)
+            for key, value in (scores or {}).items() if value is not None}
+
+
+def _clip(text, limit):
+    text = ' '.join(str(text or '').split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + '…'
+
+
+# Tool results are cut at 24,000 characters (agent.py) and the brief also lists every record: stage 4's notes get this
+# much, with excerpts and quotes shortened (then left out) when there are many notes.
+ENCODING_FACTS_CHARS = 12000
+CLIPS = ((200, 120), (120, 80), (80, 50), (50, 30), (0, 0))
+
+
+def encoding_facts(output, records=None):
+    """Stage 4 per note: place, a short excerpt, who read it (and why Claude did not), and, for a note Claude read,
+    Claude's scores and quotes beside the keyword scores, so the assistant can explain any difference note by note."""
+    for excerpt_chars, quote_chars in CLIPS:
+        out = _encoding_facts(output, records, excerpt_chars, quote_chars)
+        if len(json.dumps(out, ensure_ascii=False, default=str)) <= ENCODING_FACTS_CHARS:
+            break
+    return out
+
+
+def _encoding_facts(output, records, excerpt_chars, quote_chars):
+    by_id = {record['record_id']: record for record in records or []}
+    claude = output.get('claude')
+    compared = {row['record_id']: row for row in (claude or {}).get('comparison', [])}
+    held = {row['record_id']: row['reason'] for row in (claude or {}).get('held', [])}
+    diagnoses = output.get('diagnoses') or []
+    notes = []
+    for index, item in enumerate(output['encoded']):
+        record_id = item['narrative_id']
+        record = by_id.get(record_id, {})
+        row = compared.get(record_id)
+        note = {'record_id': record_id, 'place': record.get('admin_unit') or (row or {}).get('admin_unit') or 'unknown'}
+        withheld = claude_encoder.why_not_sent(record, record.get('gate') or {}) if record else None
+        if withheld:  # the same rule that keeps a note from Claude keeps its words out of the assistant's prompt
+            note['excerpt_withheld'] = withheld
+        elif excerpt_chars:
+            note['excerpt'] = _clip(record.get('translation_excerpt') or record.get('excerpt') or record.get('text'), excerpt_chars)
+            if record.get('translation_excerpt'):
+                note['excerpt_is_checked_translation'] = True
+        if row:
+            spans = (diagnoses[index] if index < len(diagnoses) else {}).get('evidence_spans') or {}
+            note['read_by'] = 'claude'
+            note['claude'] = _scores({'trust': item['trust_score'], 'barrier': item['adoption_barrier_score'],
+                                      'themes': item['themes'], 'confidence': item.get('confidence')} | row.get('claude', {}))
+            note['keyword'] = _scores(row.get('keyword'))
+            if quote_chars:
+                note['claude_quotes'] = {key: _clip(spans[key], quote_chars) for key in ('trust', 'barrier', 'threat', 'messenger')
+                                         if spans.get(key)}
+            removed = row.get('quotes_removed')
+            if removed:
+                note['quotes_removed'] = len(removed) if isinstance(removed, list) else removed
+        else:
+            note['read_by'] = 'keyword'
+            if record_id in held:
+                note['not_read_by_claude_because'] = held[record_id]
+            note.update(_scores({'trust': item['trust_score'], 'barrier': item['adoption_barrier_score'], 'themes': item['themes']}))
+        notes.append(note)
+    out = {'method': output.get('method'), 'mean': {k: _round(v) for k, v in output['mean'].items()},
+           'themes': output['themes'], 'per_record': notes, 'sentiment': output.get('sentiment')}
+    if claude:
+        out['claude'] = {'model': claude.get('model'), 'read': claude.get('read', 0), 'of': len(output['encoded']),
+                         'held': len(claude.get('held', [])), 'quotes_removed': claude.get('quotes_removed', 0)}
+        if claude.get('repeatable'):
+            out['claude']['repeatable'] = claude['repeatable']
+    if output.get('claude_sentiment'):
+        out['claude_sentiment'] = {key: output['claude_sentiment'].get(key) for key in ('method', 'read', 'mean', 'counts')}
+    return out
+
+
+def facts(stage, output, records=None):
+    """The engine's own numbers and labels for a finished stage, so the model has something true to explain.
+    records: the journey's records (journey.public), for the places and excerpts of stage 4's notes."""
     if stage == 'encoding':
-        return {'mean': {k: None if v is None else round(v, 3) for k, v in output['mean'].items()}, 'themes': output['themes'],
-                'per_record': [{'trust': round(e['trust_score'], 3), 'barrier': round(e['adoption_barrier_score'], 3),
-                                'themes': e['themes']} for e in output['encoded']],
-                'sentiment': output.get('sentiment')}
+        return encoding_facts(output, records)
     if stage in ('compartmental', 'agents', 'digital'):
         out = {'model': output['model'], 'initial_adoption': round(output['trajectory'][0]['adoption'], 4),
                'final_adoption': _final(output), 'horizon_days': output['horizon_days']}
@@ -150,7 +232,7 @@ def all_facts(body):
     """Every finished stage's key facts and fixed sentences: what an explanation may draw on, and nothing more.
     (Raw outputs hold every day and level of every curve, so any invented number would match one of them.)"""
     outputs = body.get('outputs') or {}
-    return {stage: {'facts': facts(stage, output), **body['presentation']['stages'].get(stage, {})}
+    return {stage: {'facts': facts(stage, output, body.get('records')), **body['presentation']['stages'].get(stage, {})}
             for stage, output in outputs.items()}
 
 
@@ -172,7 +254,7 @@ def brief(body, stage=None):
         out['card_shows'] = {'stage': _stage_title(stage), **shown.get(stage, {})}
         output = body.get('output') if body.get('stage') == stage else (body.get('outputs') or {}).get(stage)
         if output:
-            out['key_facts'] = facts(stage, output)
+            out['key_facts'] = facts(stage, output, body['records'])
     nxt = body['next_stage']
     steps = [CARD_RULE] if stage else []
     if not body['records']:

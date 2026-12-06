@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from . import engine_store as store
 from . import claude_encoder
+from .claude_encoder import capitalised, clean_draft
 from .encoding import encode_rule_based
 from .network_model import (STRATEGIES as SEEDING_STRATEGIES, robustness as network_robustness, robustness_sentences,
                             seeding_comparison, seeding_sentences)
@@ -403,8 +404,8 @@ def claude_reading(kept, records, keyword_encoded, keyword_diagnoses, topic):
         claude_encoded, claude_diagnosis, removed = result
         invented += len(removed)
         comparison.append({'record_id': source['record_id'],
-                           'keyword': {'trust': keyword_encoded[index].trust_score, 'barrier': keyword_encoded[index].adoption_barrier_score},
-                           'claude': {'trust': claude_encoded.trust_score, 'barrier': claude_encoded.adoption_barrier_score},
+                           'admin_unit': source.get('admin_unit') or records[index].metadata.admin_unit,
+                           'keyword': _scores(keyword_encoded[index]), 'claude': _scores(claude_encoded),
                            'quotes_removed': removed})
         encoded[index], diagnoses[index] = claude_encoded, claude_diagnosis
     read_count = len(comparison)
@@ -412,7 +413,32 @@ def claude_reading(kept, records, keyword_encoded, keyword_diagnoses, topic):
               'scores. Claude\'s scores are judgements with quoted evidence, not measurements, and need the researcher\'s review.'
               if read_count else 'English keyword heuristics (Claude read no notes; see claude.held); interpretations, not measurements.')
     return encoded, diagnoses, {'model': status['model'], 'read': read_count, 'held': held, 'comparison': comparison,
-                                'quotes_removed': invented, 'method': method}
+                                'quotes_removed': invented, 'method': method,
+                                'repeatable': claude_encoder.REPEATABLE if read_count else None}
+
+
+def _scores(item):
+    """The scores compared between Claude and the keyword method for one record."""
+    return {'trust': item.trust_score, 'barrier': item.adoption_barrier_score, 'sentiment': item.sentiment,
+            'confidence': item.confidence, 'themes': list(item.themes)}
+
+
+CLAUDE_SENTIMENT_BAND = 0.1  # |sentiment| up to this counts as neutral in Claude's counts
+
+
+def claude_sentiment(claude):
+    """Claude's own sentiment judgement for the notes it read (-1 to 1, per note and mean), beside the keyword or
+    classifier summary in 'sentiment', which still covers every accepted record."""
+    rows = [{'record_id': row['record_id'], 'admin_unit': row.get('admin_unit'), 'sentiment': row['claude']['sentiment']}
+            for row in claude['comparison']]
+    values = [row['sentiment'] for row in rows]
+    return {'method': f"Claude's judgement ({claude['model']}), -1 very negative to 1 very positive towards the change; "
+                      f'a judgement, not a measurement. Neutral within ±{CLAUDE_SENTIMENT_BAND}.',
+            'source': 'claude', 'read': len(rows), 'mean': round(avg(values, None), 3) if values else None,
+            'counts': {'positive': sum(v > CLAUDE_SENTIMENT_BAND for v in values),
+                       'neutral': sum(abs(v) <= CLAUDE_SENTIMENT_BAND for v in values),
+                       'negative': sum(v < -CLAUDE_SENTIMENT_BAND for v in values)},
+            'per_note': rows}
 
 
 def run_stage(journey, stage, req):
@@ -434,6 +460,7 @@ def run_stage(journey, stage, req):
                 'themes': top_items([theme for e in encoded for theme in e.themes], 6),
                 'inoculation_signal': aggregate_inoculation_parameters(diagnoses),
                 'sentiment': sentiment_summary([source['text'] for source in kept]),
+                **({'claude_sentiment': claude_sentiment(claude)} if claude and claude['read'] else {}),
                 'translated': sum(bool(source.get('translation_en')) for source in kept),
                 'method': claude['method'] if claude else 'English keyword heuristics; interpretations, not measurements.',
                 **({'claude': claude} if claude else {})}
@@ -531,18 +558,24 @@ def run_stage(journey, stage, req):
         themes = ', '.join(encoded_out['themes'][:4]) or 'cost, trust, access'
         messenger = (top or {}).get('trusted_messenger') or {'health_workers': 'a local health worker', 'community_leaders': 'a community leader',
                                                              'policy_makers': 'a district policy team'}.get(req.audience, 'a neighbour who has already adopted')
+        messenger = messenger.strip()
         signal = encoded_out['inoculation_signal']
         encoded = encoded_out['encoded']
         theme_density = sum(any(re.search('inoculation|safety|trust|social', t, re.I) for t in e['themes']) for e in encoded) / len(encoded)
         strength = clamp01(0.10 + avg([e['adoption_barrier_score'] for e in encoded], 0.35) * 0.14 + avg([e['trust_score'] for e in encoded], 0.6) * 0.12
                            + avg([e['confidence'] for e in encoded], 0.5) * 0.10 + theme_density * 0.12
                            + signal.get('inoculation_strength', 0) * 0.38 + signal.get('misinformation_risk', 0) * 0.12)
-        weak = (top or {}).get('weak_dose_claim') or 'Some messages may claim the change is only for wealthier families or cannot be sustained.'
-        refute = (top or {}).get('refutational_preemption') or 'Before accepting that claim, compare it with local households already using it, verified costs and available support.'
-        counter = (top or {}).get('counter_narrative') or 'Do not decide from a rumour alone: visit a local demonstration and ask about costs and support.'
-        booster = (top or {}).get('booster_strategy') or 'Repeat the correction through trusted local messengers after the first demonstration.'
+        # Claude's drafts lose meta wording ('for human review') and start with a capital; the fixed rule texts are used as written.
+        def draft(name):
+            text = (top or {}).get(name) or ''
+            rule_based = ((top or {}).get('evidence_spans') or {}).get('rule_based_drafts') or ''
+            return clean_draft(text) if (top or {}).get('diagnosis_mode') == 'claude' and name not in rule_based else text
+        weak = draft('weak_dose_claim') or 'Some messages may claim the change is only for wealthier families or cannot be sustained.'
+        refute = draft('refutational_preemption') or 'Before accepting that claim, compare it with local households already using it, verified costs and available support.'
+        counter = draft('counter_narrative') or 'Do not decide from a rumour alone: visit a local demonstration and ask about costs and support.'
+        booster = draft('booster_strategy') or 'Repeat the correction through trusted local messengers after the first demonstration.'
         drafts = [
-            {'type': 'pre-bunk', 'title': f'Before the rumour spreads in {region}', 'text': f'{weak} {refute} {messenger} can show the practical evidence in context.'},
+            {'type': 'pre-bunk', 'title': f'Before the rumour spreads in {region}', 'text': f'{weak} {refute} {capitalised(messenger)} can show the practical evidence in context.'},
             {'type': 'refutation', 'title': 'Refutational preemption', 'text': f'{refute} The correction should be specific, respectful, and paired with a practical next step rather than a generic denial.'},
             {'type': 'counter-feed', 'title': 'Short social counter-message', 'text': f'{counter} {booster}'},
         ]
