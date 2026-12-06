@@ -718,7 +718,7 @@ def stream_anthropic(cfg, system, messages):
                 model=cfg['model'], max_tokens=16000, system=system, messages=_anthropic_messages(messages),
                 tools=tools, output_config={'effort': 'medium'}) as stream:
             for event in stream:
-                if event.type == 'text':
+                if event.type == 'text' and event.text:  # an empty piece would show as "null" in the Studio
                     text += event.text
                     yield event.text
             final = stream.get_final_message()

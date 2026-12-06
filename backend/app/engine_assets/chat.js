@@ -1396,7 +1396,7 @@ async function sendAgent(text,{hidden=false}={}){
         if(event.type==='text'){
           typing.remove();
           if(!segment){segment=el('div',{class:'md'});segmentText='';body.append(segment);}
-          segmentText+=event.delta;
+          segmentText+=event.delta??'';
           segment.innerHTML=markdown(segmentText)+'<span class="cursor"></span>';
         }else if(event.type==='tool_start'){
           typing.remove();
