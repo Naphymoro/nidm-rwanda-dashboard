@@ -6,7 +6,7 @@ import time
 from fastapi import FastAPI, UploadFile, File, Depends, HTTPException, Header, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, RedirectResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Any, Dict, List, Optional
 from sqlalchemy.orm import Session
 
@@ -47,6 +47,7 @@ from .agent import router as agent_router
 from .transcription import router as transcription_router
 from .engine_ui import engine_html, ASSETS
 from . import durable_mirror
+from . import identity
 from .sentiment import status as sentiment_status
 
 if os.getenv("NDIM_DESKTOP") == "1" or os.getenv("NDIM_DATA_DIR"):
@@ -96,6 +97,38 @@ from .validation_workshop import router as validation_workshop_router  # guests 
 app.include_router(validation_workshop_router)
 from .sandbox import router as sandbox_router  # counterfactual sandbox (POST /engine/sandbox/counterfactual)
 app.include_router(sandbox_router)
+
+
+@app.middleware("http")
+async def signed_in_user(request, call_next):
+    """Behind Cloudflare Access: the verified email of the person signed in, for this request (identity.py)."""
+    email = identity.verify(request.headers.get("cf-access-jwt-assertion")) if identity.configured() else None
+    reset = identity.current_email.set(email)
+    try:
+        return await call_next(request)
+    finally:
+        identity.current_email.reset(reset)
+
+
+class NameChange(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+
+
+@app.get("/me")
+def who_am_i():
+    """The signed-in person (Cloudflare Access), or signed_in false where there are no identities."""
+    email = identity.current_email.get()
+    if not email:
+        return {"signed_in": False, "logout_url": None}
+    return {"signed_in": True, **identity.profile(email), "logout_url": "/cdn-cgi/access/logout"}
+
+
+@app.post("/me/name")
+def change_name(body: NameChange):
+    email = identity.current_email.get()
+    if not email:
+        raise HTTPException(404, "No signed-in person here.")
+    return {"signed_in": True, **identity.set_name(email, " ".join(body.name.split())), "logout_url": "/cdn-cgi/access/logout"}
 
 
 @app.middleware("http")

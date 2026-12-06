@@ -37,6 +37,7 @@ from .encoding import encode_rule_based
 from .inoculation import diagnose_inoculation_rule_based
 from .schemas import EncodingMode, NarrativeMetadata, NarrativeRecord
 from .storage import app_paths
+from . import identity
 from .workspaces import get_workspace
 
 log = logging.getLogger(__name__)
@@ -178,11 +179,22 @@ def load_thread(workspace, thread_id, create=False):
     get_workspace(workspace)
     target = _path(workspace, thread_id)
     try:
-        return json.loads(target.read_text(encoding='utf-8'))
+        thread = json.loads(target.read_text(encoding='utf-8'))
     except FileNotFoundError:
         if not create:
             raise HTTPException(404, 'Chat not found')
-        return {'thread_id': thread_id, 'workspace_id': workspace, 'title': '', 'created_at': store.now(), 'evidence': None, 'messages': []}
+        owner = identity.current_email.get()
+        return {'thread_id': thread_id, 'workspace_id': workspace, 'title': '', 'created_at': store.now(), 'evidence': None, 'messages': [],
+                **({'owner': owner} if owner else {})}
+    if not _mine(thread):
+        raise HTTPException(404, 'Chat not found')
+    return thread
+
+
+def _mine(thread):
+    """A chat with an owner is that person's alone (identity.py); chats from before identities have none and stay shared."""
+    owner = thread.get('owner')
+    return not owner or owner == identity.current_email.get()
 
 
 def save_thread(thread):
@@ -881,6 +893,8 @@ def list_threads(workspace: str, x_ndim_agent_token: str | None = Header(default
             thread = json.loads(file.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             continue
+        if not _mine(thread):
+            continue
         rows.append({'thread_id': thread['thread_id'], 'title': thread.get('title') or 'New chat', 'updated_at': thread.get('updated_at') or thread['created_at']})
     return JSONResponse({'threads': sorted(rows, key=lambda row: row['updated_at'], reverse=True)}, headers={'Cache-Control': 'no-store'})
 
@@ -899,7 +913,7 @@ def get_thread(workspace: str, thread_id: str, x_ndim_agent_token: str | None = 
 @router.delete('/workspaces/{workspace}/threads/{thread_id}', status_code=204)
 def delete_thread(workspace: str, thread_id: str, x_ndim_agent_token: str | None = Header(default=None)):
     _authorize(x_ndim_agent_token)
-    get_workspace(workspace)
+    load_thread(workspace, thread_id)  # 404 for someone else's chat
     _path(workspace, thread_id).unlink(missing_ok=True)
 
 

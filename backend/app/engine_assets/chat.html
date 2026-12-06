@@ -37,6 +37,7 @@
 <symbol id="i-back" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
 <symbol id="i-key" viewBox="0 0 24 24"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m10.7 12.3 9.8-9.8M17 6l3 3M14.5 8.5l2 2"/></symbol>
 <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
+<symbol id="i-logout" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></symbol>
 <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></symbol>
 </defs></svg>
 <div class="app" id="app">
@@ -53,6 +54,8 @@
     <a href="/validate"><svg><use href="#i-check"/></svg>Validation workshop</a>
     <a id="drive-link" href="#" target="_blank" rel="noreferrer" hidden><svg><use href="#i-ext"/></svg>Study files<small>Google Drive</small></a>
     <button type="button" id="access-key" hidden><svg><use href="#i-key"/></svg>Access key<small>Saved · forget</small></button>
+    <div class="me anchor" id="me" hidden><button type="button" class="me-btn" id="me-btn" aria-haspopup="menu" aria-expanded="false"><span class="me-avatar" id="me-avatar" aria-hidden="true"></span><span class="me-text"><b id="me-name"></b><small id="me-email"></small></span><svg class="chev"><use href="#i-chev"/></svg></button>
+      <div class="menu me-menu" id="me-menu" role="menu" hidden><button type="button" role="menuitem" id="me-rename"><svg><use href="#i-pencil"/></svg><span>Change your name<small>How NDIM greets you</small></span></button><a role="menuitem" id="me-logout" href="/cdn-cgi/access/logout"><svg><use href="#i-logout"/></svg><span>Log out<small>Sign in again with your email</small></span></a></div></div>
     <div class="engine"><i class="dot"></i><span id="engine-status">Connecting…</span></div>
   </div>
 </aside>
