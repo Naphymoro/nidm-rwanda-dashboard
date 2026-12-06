@@ -2,7 +2,7 @@
 
 Interview recordings from the study's Drive folder, run offline through NDIM: Kinyarwanda speech-to-text → English
 translation → privacy gate → encoding → models → digital twin → "no stoves" sandbox. Nothing was sent to Claude or
-any other online service. No transcript text is stored in this repository.
+any other online service. Only short, non-identifying excerpts are quoted here; the transcripts stay off the repository.
 
 ## Samples
 
