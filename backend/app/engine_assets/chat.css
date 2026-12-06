@@ -583,3 +583,10 @@ code,pre,kbd,.md code,.ai-body code{font-family:var(--mono)}
 .me-text small,.sb-foot .me-text small{margin-left:0}
 .me-text{text-align:left}
 .thread-group{display:none}
+
+/* ---------- Cascadia Mono (the Windows Terminal font) for the wordmark, labels and code ---------- */
+:root{--mono:'Cascadia Mono','Cascadia Code',Consolas,'SF Mono',Menlo,monospace}
+.brand span{font-family:var(--mono);font-weight:700;font-size:18px;letter-spacing:2.5px}
+.sb-label,.thread-group,.model-badge,kbd,.sb-new kbd{font-family:var(--mono);letter-spacing:.6px}
+.sb-label{font-size:11px;text-transform:uppercase}
+code,pre,.md code,.ai-body code{font-family:var(--mono)}
