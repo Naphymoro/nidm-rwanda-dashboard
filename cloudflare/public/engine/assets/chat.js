@@ -1111,7 +1111,7 @@ function updateSlash(){
 }
 function autosize(){const p=$('prompt');p.style.height='auto';p.style.height=Math.min(p.scrollHeight,240)+'px';}
 function closeMenus(except){
-  for(const [button,menu] of [['attach-btn','attach-menu'],['skill-btn','skill-menu'],['settings-btn','settings-menu']]){
+  for(const [button,menu] of [['attach-btn','attach-menu'],['skill-btn','skill-menu'],['settings-btn','settings-menu'],['me-btn','me-menu']]){
     if(menu===except)continue;
     $(menu).hidden=true;$(button).setAttribute('aria-expanded','false');
   }
@@ -1928,7 +1928,22 @@ async function createWorkspace(){
     state.threads=[];newChat();loadThreads();
   }catch(err){pushLocal({role:'ai',tone:'error',text:err.message});}
 }
-function greet(){const hour=new Date().getHours();$('greeting').textContent=hour<12?'Good morning':hour<18?'Good afternoon':'Good evening';}
+function greet(){const hour=new Date().getHours();const part=hour<12?'Good morning':hour<18?'Good afternoon':'Good evening';
+  if(!document.body.dataset.locked)$('greeting').textContent=state.me?.signed_in?`${part}, ${state.me.name}`:part;}
+// The signed-in person behind Cloudflare Access (GET /me): name in the greeting, account item at the foot of the sidebar.
+function showMe(me){
+  state.me=me;greet();
+  if(!me?.signed_in){$('me').hidden=true;return;}
+  const initials=me.name.split(/\s+/).map(w=>w[0]).join('').slice(0,2).toUpperCase()||me.email[0].toUpperCase();
+  $('me-avatar').textContent=initials;$('me-name').textContent=me.name;$('me-email').textContent=me.email;
+  $('me-logout').href=me.logout_url||'/cdn-cgi/access/logout';$('me').hidden=false;
+}
+async function renameMe(){
+  $('me-menu').hidden=true;$('me-btn').setAttribute('aria-expanded','false');
+  const name=prompt('What should NDIM call you?',state.me?.name||'');
+  if(!name||!name.trim())return;
+  try{showMe(await api('/me/name',{method:'POST',body:JSON.stringify({name:name.trim()})}));}catch(err){alert(err.message);}
+}
 function suggestions(){
   const box=$('suggestions');box.replaceChildren();
   const sample=()=>{if(!state.evidence)state.evidence={text:state.sample,name:'Synthetic NIDM teaching example',consent:'synthetic'};};
@@ -1990,6 +2005,8 @@ $('prompt').addEventListener('keydown',event=>{
   if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();send();}
 });
 $('attach-btn').onclick=()=>toggleMenu('attach-btn','attach-menu');
+$('me-btn').onclick=()=>toggleMenu('me-btn','me-menu');
+$('me-rename').onclick=renameMe;
 $('skill-btn').onclick=()=>toggleMenu('skill-btn','skill-menu');
 $('settings-btn').onclick=()=>toggleMenu('settings-btn','settings-menu');
 document.querySelectorAll('[data-attach]').forEach(button=>button.onclick=()=>{
@@ -2048,6 +2065,7 @@ async function init(){
     $('engine-status').textContent=`Engine connected · ${r.recommended_profile}`;document.body.dataset.engine='online';
     $('capacity').textContent=`This engine: ${r.cpu_available} CPU available, ${r.memory_available_mb===null?'unknown':r.memory_available_mb+' MB'} memory, recommends ${r.recommended_profile}.`;
     suggestions();
+    api('/me').then(showMe).catch(()=>{});
     // The study's Google Drive folder (NDIM_GOOGLE_DRIVE_FOLDER_ID on the engine): a link in the sidebar when one is set.
     api('/repository/google/status').then(repo=>{if(repo?.drive_url){const a=$('drive-link');a.href=repo.drive_url;a.title=repo.root_name||'Study files on Google Drive';a.hidden=false;}}).catch(()=>{});
     await loadThreads();
