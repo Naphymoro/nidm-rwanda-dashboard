@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Validation workshop · NDIM</title>
+<link rel="icon" href="data:,">
+<style>
+:root{--bg:#fbfaf7;--card:#fff;--ink:#1d1d1b;--muted:#5b5a55;--line:#d9d6cd;--accent:#0f5e57;--accent-ink:#fff;--warn:#8a4b00;--warn-bg:#fff4e0;--ok:#1f6b2a;--bad:#a32121;--focus:#1a56db}
+@media (prefers-color-scheme:dark){:root{--bg:#151513;--card:#1f1f1c;--ink:#f1efe8;--muted:#b5b2a8;--line:#3b3a35;--accent:#5fc4b8;--accent-ink:#0d1f1d;--warn:#ffc069;--warn-bg:#33270f;--ok:#7bd88a;--bad:#ff8a8a;--focus:#8ab4ff}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;padding:14px 20px;border-bottom:1px solid var(--line);background:var(--card)}
+header h1{font-size:1.25rem;margin:0}
+header a{color:var(--accent)}
+main{max-width:1100px;margin:0 auto;padding:20px}
+h2{font-size:1.35rem;margin:1.2em 0 .5em}
+h3{font-size:1.1rem;margin:1em 0 .4em}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px;margin:14px 0}
+.muted{color:var(--muted)}
+.small{font-size:.9rem}
+button,.btn{font:inherit;border:1px solid var(--accent);background:var(--accent);color:var(--accent-ink);padding:10px 16px;border-radius:9px;cursor:pointer;text-decoration:none;display:inline-block;min-height:44px}
+button.secondary,.btn.secondary{background:transparent;color:var(--accent)}
+button:disabled{opacity:.5;cursor:not-allowed}
+:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+input[type=text],select{font:inherit;padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);min-height:44px;max-width:100%}
+label{display:block}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.tabs{display:flex;gap:8px;flex-wrap:wrap}
+.tabs button[aria-pressed=true]{outline:3px solid var(--ink)}
+.note{font-size:1.15rem;white-space:pre-wrap;border-left:5px solid var(--accent);padding:8px 14px;margin:8px 0;background:var(--bg)}
+.translation{border-left-color:var(--muted)}
+fieldset{border:1px solid var(--line);border-radius:10px;margin:14px 0;padding:10px 14px}
+legend{font-weight:650;padding:0 6px}
+.q{margin:.2em 0 .5em}
+details summary{cursor:pointer;color:var(--accent)}
+.anchors{display:grid;gap:6px}
+.anchor{display:flex;gap:10px;align-items:flex-start;border:1px solid var(--line);border-radius:8px;padding:8px 10px;cursor:pointer}
+.anchor:has(input:checked){border-color:var(--accent);box-shadow:inset 0 0 0 2px var(--accent)}
+.anchor input{margin-top:5px;width:20px;height:20px;flex:none}
+.anchor .ex{display:block;color:var(--muted);font-size:.92rem}
+.themes{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:6px}
+.progress{height:10px;background:var(--line);border-radius:5px;overflow:hidden}
+.progress i{display:block;height:100%;background:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:.95rem}
+th,td{border-bottom:1px solid var(--line);padding:7px 8px;text-align:left;vertical-align:top}
+th{font-weight:650}
+td.num{font-variant-numeric:tabular-nums;white-space:nowrap}
+.scroll{overflow-x:auto}
+.alert{background:var(--warn-bg);color:var(--ink);border-left:5px solid var(--warn);padding:10px 14px;border-radius:6px}
+.err{color:var(--bad);font-weight:600}
+.okc{color:var(--ok);font-weight:600}
+.bar{display:inline-block;height:12px;background:var(--accent);border-radius:3px;vertical-align:middle}
+.key{font-family:ui-monospace,monospace;background:var(--bg);border:1px dashed var(--line);padding:4px 8px;border-radius:6px;word-break:break-all}
+.sr{position:absolute;left:-9999px}
+@media (max-width:640px){body{font-size:16px}main{padding:12px}.card{padding:14px}}
+@media (min-width:1300px){body{font-size:19px}}
+</style>
+</head>
+<body>
+<header>
+  <h1>NDIM · Validation workshop</h1>
+  <nav class="row small"><a href="/">Back to Studio</a><a href="/validate/codebook" target="_blank" rel="noopener">Codebook (JSON)</a></nav>
+</header>
+<main id="app" aria-live="polite">
+  <p>Loading…</p>
+</main>
+<script>
+'use strict';
+// Validation workshop page: facilitator view (create a session, watch progress, reveal results) and coder view
+// (code each note blind with the codebook). No external resources: it works offline from the engine.
+const $app = document.getElementById('app');
+const store = {get:(k)=>{try{return JSON.parse(localStorage.getItem('ndim-validate:'+k));}catch(e){return null;}},
+               set:(k,v)=>{try{localStorage.setItem('ndim-validate:'+k,JSON.stringify(v));}catch(e){}}};
+let codebook = null;
+function show(...kids){$app.replaceChildren(...kids.flat().filter(k=>k!==null&&k!==undefined&&k!==false));}
+
+function el(tag, attrs, ...kids){
+  const node = document.createElement(tag);
+  for(const [k,v] of Object.entries(attrs||{})){
+    if(v===null||v===undefined||v===false)continue;
+    if(k.startsWith('on'))node.addEventListener(k.slice(2),v);
+    else if(k==='text')node.textContent=v;
+    else node.setAttribute(k, v===true?'':v);
+  }
+  for(const kid of kids.flat()){if(kid===null||kid===undefined||kid===false)continue;node.append(kid instanceof Node?kid:document.createTextNode(String(kid)));}
+  return node;
+}
+async function api(path, opts={}){
+  const headers = Object.assign({'Content-Type':'application/json'}, opts.key?{'X-Facilitator-Key':opts.key}:{});
+  const res = await fetch('/validate'+path, {method:opts.method||'GET', headers, body:opts.body?JSON.stringify(opts.body):undefined});
+  let data = null; try{data = await res.json();}catch(e){}
+  if(!res.ok){const d=data&&data.detail;throw new Error(typeof d==='string'?d:Array.isArray(d)?d.map(x=>x.msg).join('; '):('Request failed ('+res.status+')'));}
+  return data;
+}
+function fmt(v, digits=2){return v===null||v===undefined?'—':(typeof v==='number'?v.toFixed(digits):String(v));}
+function params(){return new URLSearchParams(location.search);}
+function go(query){history.pushState(null,'','/validate'+(query?'?'+query:''));route();}
+window.addEventListener('popstate', route);
+function errorBox(msg){return el('p',{class:'err',role:'alert'},msg);}
+
+async function route(){
+  if(!codebook){try{codebook = await api('/codebook');}catch(e){show(errorBox('The engine did not answer: '+e.message));return;}}
+  const p = params(); const sid = p.get('session');
+  if(sid && p.get('role')==='facilitator')return facilitatorSession(sid);
+  if(sid)return coderView(sid);
+  return home();
+}
+
+// ---------- home: create or open sessions ----------
+async function home(){
+  show(el('h2',{},'Start'), el('p',{},'Guests code the same notes by hand, without seeing NDIM\'s scores. Then the room compares how well people agree with each other, and how well NDIM\'s readers agree with people.'));
+  const status = el('div');
+  const samples = (await api('/samples')).datasets;
+  const sampleSel = el('select',{id:'sample'}, samples.map(d=>el('option',{value:d.id, selected:d.id==='cooking-provoking'},`${d.topic} · ${d.level}: ${d.title} (${d.notes} notes)`)));
+  const wsSel = el('select',{id:'ws'}, el('option',{value:''},'Choose a project…'));
+  const jSel = el('select',{id:'journey',disabled:true}, el('option',{value:''},'Choose a journey…'));
+  const title = el('input',{type:'text',id:'title',placeholder:'e.g. Kigali workshop, group A',maxlength:200});
+  try{const ws = await (await fetch('/workspaces')).json();(ws.workspaces||ws||[]).forEach(w=>wsSel.append(el('option',{value:w.workspace_id},w.name||w.workspace_id)));}catch(e){}
+  wsSel.addEventListener('change', async()=>{
+    jSel.replaceChildren(el('option',{value:''},'Choose a journey…')); jSel.disabled=true;
+    if(!wsSel.value)return;
+    try{const j = await (await fetch(`/engine/workspaces/${encodeURIComponent(wsSel.value)}/journeys`)).json();
+      (j.journeys||[]).forEach(x=>jSel.append(el('option',{value:x.journey_id},x.question.slice(0,90))));jSel.disabled=false;}catch(e){}
+  });
+  const source = (name)=>el('label',{class:'row'},el('input',{type:'radio',name:'src',value:name,checked:name==='sample'}),name==='sample'?'A synthetic sample dataset':'Accepted notes from a journey');
+  async function create(){
+    const src = document.querySelector('input[name=src]:checked').value;
+    const body = {source:src, title:title.value};
+    if(src==='sample')body.dataset_id = sampleSel.value; else {body.workspace = wsSel.value; body.journey_id = jSel.value;}
+    try{const s = await api('/sessions',{method:'POST',body}); store.set('key:'+s.session_id, s.facilitator_key); go('session='+s.session_id+'&role=facilitator');}
+    catch(e){status.replaceChildren(errorBox(e.message));}
+  }
+  const createCard = el('section',{class:'card','aria-labelledby':'h-create'}, el('h3',{id:'h-create'},'Facilitator: create a coding session'),
+    el('fieldset',{},el('legend',{},'Notes to code'), source('sample'), el('label',{class:'small muted',for:'sample'},'Sample dataset'), sampleSel,
+      el('div',{style:'height:10px'}), source('journey'), el('div',{class:'row'}, el('label',{class:'sr',for:'ws'},'Project'), wsSel, el('label',{class:'sr',for:'journey'},'Journey'), jSel),
+      el('p',{class:'small muted'},'Only records the researcher accepted at stage 3 are used. If stage 4 ran with Claude, Claude\'s scores are compared too.')),
+    el('label',{for:'title'},'Session title (optional)'), title, el('p',{}), el('button',{type:'button',onclick:create},'Create session'), status);
+  const list = el('section',{class:'card','aria-labelledby':'h-list'}, el('h3',{id:'h-list'},'Sessions on this computer'));
+  const sessions = (await api('/sessions')).sessions;
+  if(!sessions.length)list.append(el('p',{class:'muted'},'None yet.'));
+  else list.append(el('div',{class:'scroll'},el('table',{},el('thead',{},el('tr',{},el('th',{},'Session'),el('th',{},'Notes'),el('th',{},'Coders (submitted)'),el('th',{},'Open as'))),
+    el('tbody',{},sessions.map(s=>el('tr',{},el('td',{},s.title,el('div',{class:'small muted'},new Date(s.created_at).toLocaleString())),el('td',{class:'num'},s.notes),el('td',{class:'num'},`${s.coders} (${s.submitted})`),
+      el('td',{},el('div',{class:'row'},el('a',{href:'?session='+s.session_id,onclick:(e)=>{e.preventDefault();go('session='+s.session_id);}},'Coder'),
+        store.get('key:'+s.session_id)?el('a',{href:'?session='+s.session_id+'&role=facilitator',onclick:(e)=>{e.preventDefault();go('session='+s.session_id+'&role=facilitator');}},'Facilitator'):null))))))));
+  $app.append(createCard, list, codebookCard());
+}
+
+function codebookCard(){
+  return el('details',{class:'card'}, el('summary',{},`Read the codebook (version ${codebook.version})`),
+    el('ul',{},codebook.how_to_use.map(t=>el('li',{},t))), el('p',{class:'small muted'},codebook.scale_mapping),
+    codebook.items.map(item=>el('div',{},el('h3',{},item.label), el('p',{class:'q'},item.question), el('p',{class:'small'},el('strong',{},'Means: '),item.definition),
+      el('p',{class:'small'},el('strong',{},'Include: '),item.include), el('p',{class:'small'},el('strong',{},'Exclude: '),item.exclude),
+      item.kind!=='multi'?el('ul',{class:'small'},item.options.map(o=>el('li',{},el('strong',{},o.label),o.example?' — '+o.example:''))):el('p',{class:'small'},item.options.map(o=>o.label).join(', ')))));
+}
+
+// ---------- facilitator ----------
+let pollTimer = null;
+async function facilitatorSession(sid){
+  clearInterval(pollTimer);
+  let key = store.get('key:'+sid) || params().get('key');
+  if(params().get('key')){store.set('key:'+sid, key); history.replaceState(null,'','/validate?session='+sid+'&role=facilitator');}
+  const joinURL = location.origin+'/validate?session='+sid;
+  const progressBox = el('div'); const resultsBox = el('div'); const status = el('div');
+  let session;
+  async function refresh(){
+    try{session = await fetch('/validate/sessions/'+sid,{headers:key?{'X-Facilitator-Key':key}:{}}).then(r=>{if(!r.ok)throw new Error('Session not found');return r.json();});}
+    catch(e){progressBox.replaceChildren(errorBox(e.message));return;}
+    const rows = session.progress;
+    progressBox.replaceChildren(
+      rows.length?el('table',{},el('thead',{},el('tr',{},el('th',{},'Coder'),el('th',{},'Progress'),el('th',{},'Status'))),
+        el('tbody',{},rows.map(r=>el('tr',{},el('td',{},r.name),el('td',{class:'num'},el('span',{class:'bar',style:`width:${Math.round(80*r.coded/r.of)}px`}),` ${r.coded} / ${r.of}`),el('td',{},r.submitted?el('span',{class:'okc'},'Submitted'):'Coding…')))))
+      :el('p',{class:'muted'},'Nobody has joined yet.'),
+      el('p',{class:'small muted'},`${rows.filter(r=>r.submitted).length} of ${rows.length} coders submitted. This list refreshes every 5 seconds.`));
+  }
+  async function showResults(){
+    try{const r = await api(`/sessions/${sid}/results`,{key}); resultsBox.replaceChildren(renderResults(r, sid, key)); resultsBox.scrollIntoView({behavior:'smooth'});}
+    catch(e){resultsBox.replaceChildren(errorBox(e.message));}
+  }
+  async function reveal(){
+    try{await api(`/sessions/${sid}/reveal`,{method:'POST',key}); await showResults(); status.replaceChildren(el('p',{class:'okc'},'Results revealed. Coders can now open them on their devices.'));}
+    catch(e){status.replaceChildren(errorBox(e.message));}
+  }
+  await refresh();
+  if(!session)return show(progressBox);
+  const isFac = session.facilitator;
+  show(
+    el('p',{},el('a',{href:'/validate',onclick:(e)=>{e.preventDefault();clearInterval(pollTimer);go('');}},'← All sessions')),
+    el('h2',{},session.title),
+    el('p',{class:'muted'},`${session.notes.length} notes · codebook ${session.codebook_version} · source: ${session.source.kind==='sample'?'synthetic sample':'journey'}${session.source.claude_model?' · Claude: '+session.source.claude_model:''}`),
+    !isFac?el('div',{class:'alert'},'This device does not have the facilitator key for this session, so it cannot reveal results.'):null,
+    el('section',{class:'card'},el('h3',{},'1. Invite coders'),
+      el('p',{},'Ask each guest to open this address on a phone or laptop on the same network, and to type their name:'),
+      el('p',{class:'key'},joinURL),
+      el('p',{class:'small muted'},'If the engine runs only on this laptop (127.0.0.1), guests cannot reach it: start it on the local network or let guests take turns on this laptop.')),
+    el('section',{class:'card'},el('h3',{},'2. Watch progress'),progressBox),
+    el('section',{class:'card'},el('h3',{},'3. Results'),
+      el('p',{},'Show the results when everyone has submitted. Only coders who submitted are counted.'),
+      el('div',{class:'row'},el('button',{type:'button',onclick:showResults,disabled:!isFac&&!session.revealed},'Preview results (this screen only)'),
+        el('button',{type:'button',class:'secondary',onclick:reveal,disabled:!isFac},session.revealed?'Revealed to coders':'Reveal to coders')),
+      isFac?el('details',{class:'small'},el('summary',{},'Facilitator key (to open this view on another device)'),el('p',{class:'key'},location.origin+'/validate?session='+sid+'&role=facilitator&key='+encodeURIComponent(key))):null,
+      status, resultsBox));
+  pollTimer = setInterval(()=>{if(params().get('session')===sid)refresh();else clearInterval(pollTimer);},5000);
+}
+
+// ---------- results ----------
+function interpretAlpha(a){if(a===null||a===undefined)return 'not defined';if(a>=0.8)return 'good';if(a>=0.667)return 'tentative';if(a>=0.4)return 'weak';if(a>0)return 'poor';return 'no better than chance';}
+function renderResults(r, sid, key){
+  const q = key?('?key='+encodeURIComponent(key)):'';
+  const out = el('div');
+  out.append(el('div',{class:'row'},
+    el('a',{class:'btn secondary',href:`/validate/sessions/${sid}/export.csv${q}`,download:''},'Download codes (CSV)'),
+    el('a',{class:'btn secondary',href:`/validate/sessions/${sid}/results${q}${q?'&':'?'}download=true`,download:''},'Download results (JSON)')));
+  out.append(el('div',{class:'alert'},el('strong',{},'Read this first. '),el('ul',{},r.caveats.map(c=>el('li',{},c)))));
+  if(r.note)out.append(el('p',{class:'err'},r.note));
+  out.append(el('p',{class:'muted'},`${r.coders.length} coders (${r.coders.join(', ')}) · ${r.notes} notes · readers: ${r.readers.join(', ')}`));
+  out.append(el('h3',{},'How well do people agree with each other?'));
+  out.append(el('div',{class:'scroll'},el('table',{},el('thead',{},el('tr',{},el('th',{},'Item'),el('th',{},'Alpha'),el('th',{},'95% interval'),el('th',{},'Reading'),el('th',{},'Notes with 2+ codes'))),
+    el('tbody',{},r.constructs.filter(c=>c.humans).map(c=>el('tr',{},el('th',{scope:'row'},c.label,el('div',{class:'small muted'},c.level)),el('td',{class:'num'},fmt(c.humans.alpha)),
+      el('td',{class:'num'},c.humans.ci95?`${fmt(c.humans.ci95[0])} to ${fmt(c.humans.ci95[1])}`:'—'),el('td',{},interpretAlpha(c.humans.alpha)),el('td',{class:'num'},c.humans.pairable_notes)))))));
+  const kappaItems = r.constructs.filter(c=>c.humans&&c.humans.pairwise_kappa&&c.humans.pairwise_kappa.length);
+  if(kappaItems.length)out.append(el('details',{},el('summary',{},'Pairwise Cohen\'s kappa (categorical items)'),
+    kappaItems.map(c=>el('div',{},el('h3',{},c.label),el('ul',{},c.humans.pairwise_kappa.map(k=>el('li',{},`${k.coders.join(' & ')}: ${fmt(k.kappa)}${k.kappa===null?' (not defined: no variation)':''}`)))))));
+  out.append(el('h3',{},'How well do NDIM\'s readers agree with people?'));
+  out.append(el('p',{class:'small muted'},'MAE: average distance from the human average (0 to 1 scale; sentiment -1 to 1). Bias: positive means the machine scores higher than people. Spearman: do they put the notes in the same order? "% of human" compares machine-human alpha with human-human alpha (mean pairwise).'));
+  const label = {keyword:'Keyword reader',claude:'Claude',constant_baseline:'Constant (no skill)'};
+  const machineRows = [];
+  for(const c of r.constructs){
+    for(const [reader,m] of Object.entries(c.machine||{})){
+      if(!m)continue;
+      machineRows.push(el('tr',{},el('th',{scope:'row'},c.label),el('td',{},label[reader]||reader,m.constant!==undefined?el('div',{class:'small muted'},'always '+fmt(m.constant)):null),
+        el('td',{class:'num'},fmt(m.mae)),el('td',{class:'num'},fmt(m.bias)),el('td',{class:'num'},fmt(m.spearman)),
+        el('td',{class:'num'},m.agreement_with_majority!==undefined?fmt(m.agreement_with_majority*100,0)+'% match':fmt(m.mean_jaccard_vs_humans)),
+        el('td',{class:'num'},fmt(m.machine_human_alpha)),el('td',{class:'num'},m.pct_of_human_alpha===null||m.pct_of_human_alpha===undefined?'—':m.pct_of_human_alpha+'%')));
+    }
+  }
+  out.append(el('div',{class:'scroll'},el('table',{},el('thead',{},el('tr',{},el('th',{},'Item'),el('th',{},'Reader'),el('th',{},'MAE'),el('th',{},'Bias'),el('th',{},'Spearman'),el('th',{},'Match / overlap'),el('th',{},'Alpha with people'),el('th',{},'% of human'))),el('tbody',{},machineRows))));
+  out.append(el('p',{class:'small muted'},'Themes: "overlap" is the share of themes in common (Jaccard) with each coder. People among themselves: '+fmt(r.constructs.find(c=>c.item==='themes').human_mean_jaccard)+'. Keyword themes "local grounding" have no codebook match and are left out; "inoculation" counts as misinformation.'));
+  out.append(el('h3',{},'Where did people disagree most?'));
+  out.append(el('p',{class:'small muted'},'Largest first. Discuss these notes: was the note ambiguous, or the codebook?'));
+  const shown = ['trust_overall','barrier','sentiment','rumour_present','stance'];
+  const machineValue = (m,item)=>({trust_overall:fmt(m.trust),barrier:fmt(m.barrier),sentiment:fmt(m.sentiment),rumour_present:fmt(m.rumour_present)})[item]||'—';
+  r.disagreements.forEach((d,i)=>{
+    const head = el('tr',{},el('th',{},'Item'),r.coders.map(n=>el('th',{},n)),Object.keys(d.machine).map(k=>el('th',{},label[k]||k)));
+    const body = shown.map(item=>el('tr',{},el('th',{scope:'row'},codebook.items.find(x=>x.id===item).label),
+      r.coders.map(n=>el('td',{class:'num'},fmt(d.items[item].codes[n],0))),
+      Object.values(d.machine).map(m=>el('td',{class:'num'},machineValue(m,item)))));
+    out.append(el('details',{class:'card',open:i<2},
+      el('summary',{},`${d.note_id} · disagreement ${fmt(d.disagreement)} · ${d.admin_unit||''}`),
+      el('p',{class:'note'},d.excerpt+(d.excerpt.length>=200?'…':'')),
+      el('div',{class:'scroll'},el('table',{},el('thead',{},head),el('tbody',{},body)))));
+  });
+  out.append(el('p',{class:'small muted'},'Human scales are shown as anchors (1-5, sentiment -2..+2); machine scores as 0-1 (sentiment -1..1). Anchor 1→0, 2→0.25, 3→0.5, 4→0.75, 5→1.'));
+  return out;
+}
+
+// ---------- coder ----------
+async function coderView(sid){
+  clearInterval(pollTimer);
+  let session;
+  try{session = await api('/sessions/'+sid);}catch(e){return show(errorBox(e.message));}
+  let me = store.get('coder:'+sid);
+  if(me){try{me = await api(`/sessions/${sid}/coders/${me.coder_id}`);}catch(e){me = null;}}
+  if(!me)return joinForm(sid, session);
+  if(me.submitted)return afterSubmit(sid, session, me);
+  return codeNotes(sid, session, me);
+}
+
+function joinForm(sid, session){
+  const name = el('input',{type:'text',id:'name',autocomplete:'nickname',maxlength:60,required:true});
+  const status = el('div');
+  async function join(e){
+    e.preventDefault();
+    try{const r = await api(`/sessions/${sid}/coders`,{method:'POST',body:{name:name.value}}); store.set('coder:'+sid,{coder_id:r.coder_id}); coderView(sid);}
+    catch(err){status.replaceChildren(errorBox(err.message));}
+  }
+  show(el('h2',{},session.title),
+    el('section',{class:'card'},el('form',{onsubmit:join},
+      el('p',{},`You will read ${session.notes.length} short notes and answer the same questions for each. There are no right answers: we want your honest reading. You will see NDIM's scores after you submit.`),
+      el('label',{for:'name'},'Your first name or a nickname'),name,el('p',{}),el('button',{type:'submit'},'Start coding'),
+      el('p',{class:'small muted'},'If you change device, type the same name to continue where you left off.'),status)),
+    codebookCard());
+  name.focus();
+}
+
+function codeNotes(sid, session, me){
+  const notes = session.notes;
+  let index = Math.max(0, notes.findIndex(n=>!me.codes[n.note_id])); if(index<0)index=0;
+  const draft = {}; notes.forEach(n=>draft[n.note_id]=Object.assign({}, me.codes[n.note_id]||{}));
+  function render(){
+    const note = notes[index]; const codes = draft[note.note_id];
+    const done = Object.keys(me.codes).length;
+    const status = el('div',{'aria-live':'assertive'});
+    const form = el('form',{onsubmit:async(e)=>{e.preventDefault();
+      const fd = new FormData(form); const body = {};
+      for(const item of codebook.items){
+        if(item.kind==='multi')body[item.id]=fd.getAll(item.id);
+        else{const v = fd.get(item.id); body[item.id] = v===null||v==='null'?null:(item.kind==='scale'?Number(v):v);
+          if(v===null&&item.required){status.replaceChildren(errorBox(`Please answer: ${item.label}`));form.querySelector(`[name="${item.id}"]`).focus();return;}}
+      }
+      for(const id of ['trust_innovation','trust_messenger','trust_institutions'])if(fd.get(id)===null){status.replaceChildren(errorBox(`Please answer: ${codebook.items.find(i=>i.id===id).label} (choose "Not mentioned" if the note says nothing)`));form.querySelector(`[name="${id}"]`).focus();return;}
+      try{const r = await api(`/sessions/${sid}/coders/${me.coder_id}/codes/${note.note_id}`,{method:'PUT',body:{codes:body}});
+        me.codes[note.note_id]=r.codes; draft[note.note_id]=Object.assign({},r.codes);
+        const next = notes.findIndex((n,i)=>i>index&&!me.codes[n.note_id]); const any = notes.findIndex(n=>!me.codes[n.note_id]);
+        index = next>=0?next:any>=0?any:index; render(); window.scrollTo(0,0);}
+      catch(err){status.replaceChildren(errorBox(err.message));}
+    }});
+    for(const item of codebook.items){
+      const fs = el('fieldset',{},el('legend',{},item.label),el('p',{class:'q'},item.question),
+        el('details',{class:'small'},el('summary',{},'What counts?'),el('p',{},item.definition),el('p',{},el('strong',{},'Include: '),item.include),el('p',{},el('strong',{},'Exclude: '),item.exclude)));
+      if(item.kind==='multi'){
+        fs.append(el('div',{class:'themes'},item.options.map(o=>el('label',{class:'anchor'},el('input',{type:'checkbox',name:item.id,value:o.value,checked:(codes[item.id]||[]).includes(o.value)}),el('span',{},o.label)))));
+      }else{
+        fs.append(el('div',{class:'anchors',role:'radiogroup'},item.options.map(o=>{
+          const val = o.value===null?'null':String(o.value);
+          const cur = codes[item.id]===undefined?undefined:(codes[item.id]===null?'null':String(codes[item.id]));
+          return el('label',{class:'anchor'},el('input',{type:'radio',name:item.id,value:val,checked:cur===val,
+            onchange:item.id==='rumour_present'?(e)=>{const none=form.querySelector('input[name=stance][value=none]');if(e.target.value==='no'&&none)none.checked=true;}:null}),
+            el('span',{},el('strong',{},item.kind==='scale'&&o.value!==null&&item.id!=='sentiment'?`${o.value} · ${o.label}`:o.label),o.example?el('span',{class:'ex'},o.example):null));
+        })));
+      }
+      form.append(fs);
+    }
+    form.append(status, el('div',{class:'row'},el('button',{type:'submit'},index<notes.length-1||done<notes.length-1?'Save and next':'Save')));
+    const allDone = Object.keys(me.codes).length===notes.length;
+    show(
+      el('h2',{},`${me.name}: note ${index+1} of ${notes.length}`),
+      el('div',{class:'progress',role:'progressbar','aria-valuemin':0,'aria-valuemax':notes.length,'aria-valuenow':done,'aria-label':'Notes coded'},el('i',{style:`width:${100*done/notes.length}%`})),
+      el('nav',{class:'tabs','aria-label':'Notes'},notes.map((n,i)=>el('button',{type:'button',class:'secondary','aria-pressed':i===index?'true':'false',onclick:()=>{index=i;render();}},`${i+1}${me.codes[n.note_id]?' ✓':''}`))),
+      el('section',{class:'card'},
+        el('p',{class:'small muted'},note.admin_unit||''),
+        el('p',{class:'note',lang:note.language||'en'},note.text),
+        note.translation_en?el('div',{},el('p',{class:'small muted'},`English translation (checked by: ${note.translation_checked_by||'—'})`),el('p',{class:'note translation',lang:'en'},note.translation_en)):null,
+        form),
+      allDone?el('section',{class:'card'},el('p',{},'You have coded every note. Check any note again with the buttons above, then submit. After submitting you cannot change your codes.'),
+        el('button',{type:'button',onclick:async()=>{try{await api(`/sessions/${sid}/coders/${me.coder_id}/submit`,{method:'POST'});coderView(sid);}catch(err){alert(err.message);}}},'Submit my codes')):null);
+  }
+  render();
+}
+
+async function afterSubmit(sid, session, me){
+  const resultsBox = el('div');
+  async function tryResults(){try{const r = await api(`/sessions/${sid}/results`);resultsBox.replaceChildren(renderResults(r,sid,null));}catch(e){resultsBox.replaceChildren(el('p',{class:'muted'},e.message+' Ask the facilitator, then press the button again.'));}}
+  const rows = session.notes.map((n,i)=>{const mine = me.codes[n.note_id]; const kw = (me.machine[n.note_id]||{}).keyword||{}; const cl = (me.machine[n.note_id]||{}).claude;
+    const s = (item,v)=>v===null||v===undefined?'—':item==='sentiment'?({'-2':-1,'-1':-0.5,'0':0,'1':0.5,'2':1})[v]:({1:0,2:0.25,3:0.5,4:0.75,5:1})[v];
+    return el('tr',{},el('th',{scope:'row'},`Note ${i+1}`),
+      el('td',{class:'num'},`${fmt(s('t',mine.trust_overall))} / ${fmt(kw.trust)}${cl?' / '+fmt(cl.trust):''}`),
+      el('td',{class:'num'},`${fmt(s('b',mine.barrier))} / ${fmt(kw.barrier)}${cl?' / '+fmt(cl.barrier):''}`),
+      el('td',{class:'num'},`${fmt(s('sentiment',mine.sentiment))} / ${fmt(kw.sentiment)}${cl?' / '+fmt(cl.sentiment):''}`),
+      el('td',{},`${mine.rumour_present} / ${kw.rumour_present||'—'}`));});
+  const hasClaude = session.notes.some(n=>(me.machine[n.note_id]||{}).claude);
+  show(el('h2',{},`Thank you, ${me.name}`),el('p',{class:'okc'},'Your codes are submitted.'),
+    el('section',{class:'card'},el('h3',{},'Your reading beside NDIM\'s'),el('p',{class:'small muted'},`Each cell: you / keyword reader${hasClaude?' / Claude':''}. Scores on 0-1 (sentiment -1 to 1).`),
+      el('div',{class:'scroll'},el('table',{},el('thead',{},el('tr',{},el('th',{},'Note'),el('th',{},'Overall trust'),el('th',{},'Barrier'),el('th',{},'Sentiment'),el('th',{},'Rumour'))),el('tbody',{},rows)))),
+    el('section',{class:'card'},el('h3',{},'Room results'),el('button',{type:'button',onclick:tryResults},'Show room results'),resultsBox));
+  tryResults();
+}
+
+route();
+</script>
+</body>
+</html>
