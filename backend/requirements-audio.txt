@@ -7,7 +7,9 @@
 #   English/French/other: Systran/faster-whisper-<NDIM_WHISPER_MODEL, default small>      MIT, ~0.5 GB
 #   Kinyarwanda:          leophill/whisper-large-v3-turbo-sw-kinyarwanda-ct2 (NDIM_WHISPER_RW_MODEL)  Apache-2.0, 1.6 GB
 #     Measured 2026-12-06 on a 4-core CPU (int8): loads in ~7-20 s, transcribes at ~0.7 x real time (10 min audio ~7 min).
-#   Translation rw->en:   facebook/nllb-200-distilled-600M (NDIM_NLLB_MODEL)                CC-BY-NC-4.0 (non-commercial only), 2.5 GB
+#   Translation rw->en:   JustFrederik/nllb-200-distilled-600M-ct2-int8 (NDIM_NLLB_MODEL), a CTranslate2 int8 conversion of
+#                         Meta's NLLB-200 600M, with Meta's tokenizer: CC-BY-NC-4.0 (non-commercial only), ~0.6 GB.
+#     Measured 2026-12-06 on a 4-core CPU: loads in ~11 s, ~1-2 s per sentence.
 faster-whisper==1.2.1
 # faster-whisper 1.2.1 calls av.open(metadata_errors=...), which PyAV 17+ removed: decoding fails without this pin.
 av>=14,<17

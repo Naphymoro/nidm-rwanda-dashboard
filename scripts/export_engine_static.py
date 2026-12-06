@@ -33,6 +33,7 @@ LINKS = {
     '/classic-workbench': '/',
     '/manual': '/manual/',
     '/function-coverage': COVERAGE_URL,
+    '/validate': 'https://ndim-engine.couma.workers.dev/validate',  # served by the engine (validation_workshop.py)
 }
 # The public engine the static pages use when the link has no ?api= (so https://nidm-engine.pages.dev/engine/ works).
 DEFAULT_API = 'https://ndim-engine.couma.workers.dev'

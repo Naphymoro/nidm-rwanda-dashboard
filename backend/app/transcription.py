@@ -24,7 +24,7 @@ for another CTranslate2 model). No such model: 503, never a silent fall-back to 
 Translation into English (POST /engine/transcribe/translate) drafts the translation_en a non-English record needs:
 1. claude: when the researcher's Anthropic key is set up for the Claude note reader (claude_encoder.status), and only
    for text with research_use or synthetic permission and no personal-data flag (claude_encoder.why_not_sent).
-2. nllb: facebook/nllb-200-distilled-600M on this computer (transformers; CC-BY-NC-4.0: non-commercial use only).
+2. nllb: NLLB-200 600M (Meta) on this computer, CTranslate2 int8 conversion (CC-BY-NC-4.0: non-commercial use only).
 Workers AI's translation model (m2m100) has no Kinyarwanda, so the hosted engine offers none. Every machine translation
 is a draft: the record still needs the name of the person who checked it (journey.EvidenceItem.translation_checked_by).
 
@@ -68,7 +68,11 @@ SENDS_TO = {'hosted': 'Cloudflare Workers AI', 'local': None, 'openai': 'OpenAI'
 HOSTED_MODEL = '@cf/openai/whisper-large-v3-turbo'
 RW_MODEL = 'leophill/whisper-large-v3-turbo-sw-kinyarwanda-ct2'
 RW_PROXY_LANGUAGE = 'sw'  # the fine-tune reuses Whisper's Swahili token for Kinyarwanda (its model card)
-NLLB_MODEL = 'facebook/nllb-200-distilled-600M'
+# NLLB-200 600M (Meta, CC-BY-NC-4.0) in CTranslate2 int8 form: the official repository ships only a pickle
+# (pytorch_model.bin), which transformers refuses to load with torch < 2.6 (CVE-2025-32434), and NDIM pins torch 2.5.1.
+# CTranslate2 already comes with faster-whisper. The tokenizer is Meta's own.
+NLLB_MODEL = 'JustFrederik/nllb-200-distilled-600M-ct2-int8'
+NLLB_TOKENIZER = 'facebook/nllb-200-distilled-600M'
 NLLB_CODES = {'rw': 'kin_Latn', 'fr': 'fra_Latn', 'sw': 'swh_Latn'}
 CHUNK = 1 << 20
 # Whisper reports some languages by name (OpenAI verbose_json) and others by code.
@@ -448,7 +452,7 @@ TRANSLATE_LANGUAGE = {'rw': 'Kinyarwanda', 'fr': 'French', 'other': 'the origina
 
 
 def nllb_installed():
-    return all(importlib.util.find_spec(name) is not None for name in ('transformers', 'sentencepiece'))
+    return all(importlib.util.find_spec(name) is not None for name in ('ctranslate2', 'transformers', 'sentencepiece'))
 
 
 def nllb_model_name():
@@ -463,7 +467,7 @@ def translation_engines():
              'reason': claude.get('reason'), 'sends_text_to': 'Anthropic',
              'rule': 'only text with research-use or synthetic permission and no personal-data flag is sent'},
             {'id': 'nllb', 'label': 'NLLB-200 on this computer', 'available': nllb_installed(), 'model': nllb_model_name(),
-             'reason': None if nllb_installed() else 'transformers and sentencepiece are not installed (pip install -r backend/requirements-audio.txt).',
+             'reason': None if nllb_installed() else 'ctranslate2, transformers and sentencepiece are not installed (pip install -r backend/requirements-audio.txt).',
              'sends_text_to': None, 'licence': 'CC-BY-NC-4.0: non-commercial use only'}]
     return rows
 
@@ -523,17 +527,22 @@ def translate_nllb(text, source):
     try:
         with _local_lock:
             if name not in _nllb:
-                from transformers import AutoModelForSeq2SeqLM, AutoTokenizer  # optional: backend/requirements-audio.txt
-                _nllb[name] = (AutoTokenizer.from_pretrained(name, src_lang=NLLB_CODES.get(source, 'kin_Latn')),
-                               AutoModelForSeq2SeqLM.from_pretrained(name))
-            tokenizer, model = _nllb[name]
+                import ctranslate2  # optional: backend/requirements-audio.txt (comes with faster-whisper)
+                from huggingface_hub import snapshot_download
+                from transformers import AutoTokenizer
+                tokenizer_name = os.getenv('NDIM_NLLB_TOKENIZER', '').strip() or NLLB_TOKENIZER
+                _nllb[name] = (AutoTokenizer.from_pretrained(tokenizer_name, src_lang=NLLB_CODES.get(source, 'kin_Latn')),
+                               ctranslate2.Translator(snapshot_download(name), device='cpu', compute_type='int8'))
+            tokenizer, translator = _nllb[name]
             tokenizer.src_lang = NLLB_CODES.get(source, 'kin_Latn')
-            target = tokenizer.convert_tokens_to_ids('eng_Latn')
             out = []
-            for piece in _chunks(text):
-                inputs = tokenizer(piece, return_tensors='pt', truncation=True, max_length=512)
-                tokens = model.generate(**inputs, forced_bos_token_id=target, max_new_tokens=512, num_beams=4)
-                out.append(tokenizer.batch_decode(tokens, skip_special_tokens=True)[0].strip())
+            # One sentence at a time: given several at once, NLLB tends to translate the first and drop the rest.
+            pieces = [piece for sentence in re.split(r'(?<=[.!?…])\s+|\n+', text) if sentence.strip() for piece in _chunks(sentence)]
+            for piece in pieces:
+                tokens = tokenizer.convert_ids_to_tokens(tokenizer.encode(piece, truncation=True, max_length=512))
+                result = translator.translate_batch([tokens], target_prefix=[['eng_Latn']], beam_size=4, max_decoding_length=512)
+                hypothesis = result[0].hypotheses[0][1:]  # drop the eng_Latn prefix
+                out.append(tokenizer.decode(tokenizer.convert_tokens_to_ids(hypothesis), skip_special_tokens=True).strip())
     except Exception as exc:  # download, memory: say what failed, never the text
         log.warning('NLLB translation failed: %s', type(exc).__name__)
         raise EngineFailed(f'NLLB could not translate ({type(exc).__name__}: {str(exc)[:200]})')
