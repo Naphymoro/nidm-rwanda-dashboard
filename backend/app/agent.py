@@ -19,6 +19,7 @@ from fastapi import APIRouter, Header, HTTPException, Query
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from .security import lock_active
 from . import agent_checks
 from . import agent_journey as journey_chat
 from . import agent_learning as learning
@@ -618,7 +619,7 @@ def status():
     cfg = resolve()
     return JSONResponse({'available': cfg['available'], 'provider': cfg.get('provider'), 'model': cfg.get('model'),
                          'model_label': model_label(cfg.get('model'))[0],
-                         'reason': cfg.get('reason'), 'configurable': local_mode(), 'token_required': bool(os.getenv('NDIM_AGENT_ACCESS_TOKEN')),
+                         'reason': cfg.get('reason'), 'configurable': local_mode(), 'token_required': bool(os.getenv('NDIM_AGENT_ACCESS_TOKEN')) or lock_active(),
                          'providers': sorted(PROVIDERS),
                          'personal': [{'provider': name, 'model': PROVIDERS[name]['model']} for name in PERSONAL],
                          'learning': local_mode()},

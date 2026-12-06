@@ -13,6 +13,8 @@ interface Env {
   NDIM_MIRROR_TOKEN: string;
   NDIM_SYNC_TOKENS?: string; // access keys for shared answers (src/shared-answers.ts); never given to the container
   DATABASE_URL?: string;
+  NDIM_ACCESS_TOKEN?: string; // locks the engine's data routes (backend/app/security.py); unset: open demo
+  NDIM_HOSTED_REAL_DATA?: string; // "1": the hosted engine accepts non-synthetic records
   AI: Ai;
   NDIM_AI_TOKEN?: string; // the engine's key for /__ai (src/ai.ts); unset: no research assistant
   NDIM_AI_MODEL?: string;
@@ -90,6 +92,10 @@ export class NdimEngine extends Container<Env> {
       NDIM_ALLOWED_ORIGINS: env.NDIM_ALLOWED_ORIGINS,
       NDIM_MIRROR_TOKEN: env.NDIM_MIRROR_TOKEN,
       ...(env.DATABASE_URL ? { DATABASE_URL: env.DATABASE_URL } : {}),
+      // Hosted access lock (backend/app/security.py): with NDIM_ACCESS_TOKEN set (a Worker secret) every data route needs
+      // it; unset, the public demo stays open and synthetic-only. NDIM_HOSTED_REAL_DATA="1" admits non-synthetic records.
+      ...(env.NDIM_ACCESS_TOKEN ? { NDIM_ACCESS_TOKEN: env.NDIM_ACCESS_TOKEN } : {}),
+      ...(env.NDIM_HOSTED_REAL_DATA ? { NDIM_HOSTED_REAL_DATA: env.NDIM_HOSTED_REAL_DATA } : {}),
       // The engine's research assistant, on Workers AI through this Worker (src/ai.ts). NDIM_AGENT_PUBLIC: open to
       // visitors without an access token, because the Worker caps use per day and per visitor.
       ...(assistantOn(env) ? {
