@@ -314,7 +314,8 @@ function aiBlock(parts){
     }
   }
   const last=[...parts].reverse().find(m=>m.role==='assistant'&&m.content);
-  if(last)body.append(feedbackBar(last));
+  const bar=last&&feedbackBar(last);  // null on hosted engines (no learning); append(null) would print "null"
+  if(bar)body.append(bar);
   return el('div',{class:'msg ai'},avatar(),body);
 }
 const TOOL_LABELS={plan_experiment:'Planned an experiment',get_run:'Read experiment results',compare_runs:'Compared experiments',list_runs:'Listed experiments',search_library:'Searched the library',read_library:'Read the library',list_lessons:'Listed guided labs',encode_evidence:'Encoded the notes',
