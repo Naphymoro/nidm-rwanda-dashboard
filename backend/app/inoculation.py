@@ -319,8 +319,9 @@ def _diagnose_anthropic(record: NarrativeRecord, encoded: Optional[EncodedNarrat
         return diagnose_inoculation_rule_based(record, encoded, "anthropic key missing; deterministic inoculation fallback")
     body = {
         "model": model or PROVIDER_DEFAULTS["anthropic"]["model"],
-        "max_tokens": 1300,
-        "temperature": 0.15,
+        # Current Claude models think before answering and reject temperature (400); low effort keeps this fast.
+        "max_tokens": 16000,
+        "output_config": {"effort": "low"},
         "system": INOCULATION_DIAGNOSIS_SYSTEM_PROMPT,
         "messages": [{"role": "user", "content": INOCULATION_DIAGNOSIS_USER_TEMPLATE.format(text=record.text, encoding=json.dumps(encoded.model_dump() if encoded else {}))}],
     }

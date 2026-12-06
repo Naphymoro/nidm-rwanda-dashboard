@@ -11765,7 +11765,7 @@ WORKFLOW_UI_HTML = r"""<!doctype html>
         return {
           openai: { model: "gpt-4o-mini", baseUrl: "", keyLabel: "OpenAI API key" },
           "azure-openai": { model: "deployment-name", baseUrl: "https://RESOURCE.openai.azure.com/openai/deployments/DEPLOYMENT", keyLabel: "Azure OpenAI key" },
-          anthropic: { model: "claude-3-5-haiku-latest", baseUrl: "", keyLabel: "Anthropic API key" },
+          anthropic: { model: "claude-opus-5-5", baseUrl: "", keyLabel: "Anthropic API key" },
           gemini: { model: "gemini-1.5-flash", baseUrl: "https://generativelanguage.googleapis.com/v1beta", keyLabel: "Gemini API key" },
           openrouter: { model: "openai/gpt-4o-mini", baseUrl: "https://openrouter.ai/api/v1", keyLabel: "OpenRouter key" },
           mistral: { model: "mistral-small-latest", baseUrl: "https://api.mistral.ai/v1", keyLabel: "Mistral key" },

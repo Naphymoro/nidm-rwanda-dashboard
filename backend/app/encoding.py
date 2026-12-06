@@ -20,7 +20,7 @@ PROVIDER_DEFAULTS: Dict[str, Dict[str, Optional[str]]] = {
     "azure-openai": {"env": "AZURE_OPENAI_API_KEY", "model": "gpt-4o-mini", "base_url": "AZURE_OPENAI_ENDPOINT"},
     "openrouter": {"env": "OPENROUTER_API_KEY", "model": "openai/gpt-4o-mini", "base_url": "https://openrouter.ai/api/v1"},
     "mistral": {"env": "MISTRAL_API_KEY", "model": "mistral-small-latest", "base_url": "https://api.mistral.ai/v1"},
-    "anthropic": {"env": "ANTHROPIC_API_KEY", "model": "claude-3-5-haiku-latest", "base_url": "https://api.anthropic.com/v1/messages"},
+    "anthropic": {"env": "ANTHROPIC_API_KEY", "model": "claude-opus-5-5", "base_url": "https://api.anthropic.com/v1/messages"},
     "gemini": {"env": "GEMINI_API_KEY", "model": "gemini-1.5-flash", "base_url": "https://generativelanguage.googleapis.com/v1beta"},
     "ollama": {"env": None, "model": "llama3.1", "base_url": "http://127.0.0.1:11434/api/chat"},
     "lmstudio": {"env": None, "model": "local-model", "base_url": "http://127.0.0.1:1234/v1"},
@@ -349,7 +349,7 @@ def _post_json(url: str, body: Dict[str, Any], headers: Dict[str, str]) -> Dict[
         headers={**headers, "Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=45) as response:
+    with urllib.request.urlopen(req, timeout=120) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
@@ -359,8 +359,9 @@ def _encode_anthropic(record: NarrativeRecord, mode: EncodingMode, api_key: Opti
         return encode_rule_based(record, mode, "anthropic key missing; deterministic fallback")
     body = {
         "model": model or PROVIDER_DEFAULTS["anthropic"]["model"],
-        "max_tokens": 900,
-        "temperature": 0.2,
+        # Current Claude models think before answering and reject temperature (400); low effort keeps this fast.
+        "max_tokens": 16000,
+        "output_config": {"effort": "low"},
         "system": NARRATIVE_ENCODING_SYSTEM_PROMPT,
         "messages": [{"role": "user", "content": NARRATIVE_ENCODING_USER_TEMPLATE.format(text=record.text)}],
     }
