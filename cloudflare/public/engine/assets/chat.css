@@ -595,3 +595,19 @@ code,pre,.md code,.ai-body code{font-family:var(--mono)}
 .welcome-mark{width:56px;height:56px;box-shadow:0 6px 20px #1414131f}
 :root[data-theme=dark] .logo,:root[data-theme=dark] .welcome-mark,:root[data-theme=dark] .avatar svg{box-shadow:0 0 0 1px #ffffff26}
 @media(prefers-color-scheme:dark){:root:not([data-theme=light]) .logo,:root:not([data-theme=light]) .welcome-mark,:root:not([data-theme=light]) .avatar svg{box-shadow:0 0 0 1px #ffffff26}}
+
+/* ---------- Bolder Segoe (user's choice over Tahoma): Segoe UI Variable allows in-between weights on Windows 11;
+   older systems fall back to Segoe UI 400/600. Darker greys for a Tahoma-like solidity. ---------- */
+:root{--ui:'Segoe UI Variable Text','Segoe UI Variable','Segoe WPC','Segoe UI',system-ui,-apple-system,BlinkMacSystemFont,'Helvetica Neue',sans-serif;--muted:#46453f;--faint:#6f6e67}
+:root[data-theme=dark]{--muted:#d6d4cb;--faint:#aeaca3}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--muted:#d6d4cb;--faint:#aeaca3}}
+body{-webkit-font-smoothing:auto;font-weight:450}
+.md,.ai-body>p,.ai-body .prose{font-weight:450}
+.md strong,.ai-body strong,b{font-weight:700}
+.welcome h2{font-family:'Segoe UI Variable Display','Segoe UI',var(--ui);font-weight:700;letter-spacing:-.4px}
+.welcome p{font-weight:450}
+.chat-title{font-weight:650}
+.sb-nav a,.sb-nav button,.thread-item>button:first-child,.me-menu>button,.me-menu>a{font-weight:500}
+.sb-new{font-weight:650}
+.me-text b{font-weight:650}
+.suggestions button,.btn,.chip-btn{font-weight:500}
