@@ -590,3 +590,8 @@ code,pre,kbd,.md code,.ai-body code{font-family:var(--mono)}
 .sb-label,.thread-group,.model-badge,kbd,.sb-new kbd{font-family:var(--mono);letter-spacing:.6px}
 .sb-label{font-size:11px;text-transform:uppercase}
 code,pre,.md code,.ai-body code{font-family:var(--mono)}
+/* Logo A (dark tile): keep its rounded-square shape everywhere; a hairline edge so it stands out on dark grounds */
+.logo,.welcome-mark,.avatar,.avatar svg{border-radius:28%;background:none}
+.welcome-mark{width:56px;height:56px;box-shadow:0 6px 20px #1414131f}
+:root[data-theme=dark] .logo,:root[data-theme=dark] .welcome-mark,:root[data-theme=dark] .avatar svg{box-shadow:0 0 0 1px #ffffff26}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]) .logo,:root:not([data-theme=light]) .welcome-mark,:root:not([data-theme=light]) .avatar svg{box-shadow:0 0 0 1px #ffffff26}}
