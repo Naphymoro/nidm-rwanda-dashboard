@@ -19,11 +19,13 @@ LIMITS = {
               'measured network. The band shows chance across runs only; the network check compares assumed shapes, '
               'not real ones. Not a forecast.',
     'digital': 'Re-runs the hybrid model from the researcher\'s field observations. It is still uncalibrated: one '
-               'observed level does not fit the model to reality.',
-    'bayes': 'The signal update treats keyword scores as pseudo-observations; the number of pseudo-trials is a tool '
-             'convention. An adoption curve is fitted only to an observed series the researcher supplied.',
-    'rl': 'The ranking restates the tool\'s fixed assumed lifts and costs; no data estimated them. It is not advice '
-          'on which action to take.',
+               'observed level does not fit the model to reality, and time is in model days, not calendar days.',
+    'bayes': 'The signal update treats the mean note score as observations whose weight falls when notes disagree; the '
+             'cap of 12 per note is a tool convention and reader (coder) error is not included. An adoption curve is '
+             'fitted only to an observed series the researcher supplied, and is reported as not fitted when the fit '
+             'fails or misses the data.',
+    'rl': 'The ranking is set by built-in constants (assumed lifts and costs), not by the evidence: the notes cannot '
+          'change the order. No data estimated those constants. It is not advice on which action to take.',
     'regional': 'Averages of keyword scores per place. A place with one or two records says little about the place. '
                 'The rule of thumb is a threshold rule, not a model result.',
     'graph': 'Links show that a place, a theme and a signal occur together in the records. They are not causal.',
@@ -32,7 +34,8 @@ LIMITS = {
                    'households on assumed networks, with an assumed persuasion weight; it compares strategies inside the '
                    'model, not in any community, and is not advice on whom to recruit.',
     'policy': 'A draft for the research team\'s review: options for discussion, not recommendations. The evidence grade '
-              'and readiness come from the number of records and encoder confidence only.',
+              'comes from the number of records, distinct places and encoder confidence only; it does not assess '
+              'sampling, representativeness or coding accuracy, and no grade means the evidence is ready for policy.',
 }
 
 INTRO = ('**The journey, in six phases**\n\n'
@@ -80,7 +83,7 @@ def curve_sentences(output):
     """The endpoint as the illustrative model's, never as a forecast, and saturation said out loud."""
     final, day = final_adoption(output['trajectory']), int(round(output['trajectory'][-1]['day']))
     name = MODEL_NAMES.get(output['model'], output['model'])
-    sentences = [f'In the illustrative {name} model, adoption is {final} at day {day}.']
+    sentences = [f'In the illustrative {name} model, adoption is {final} at model day {day} (uncalibrated).']
     if final >= SATURATED:
         sentences.append(f'Adoption ends at {final} of 1.0: the model has saturated, so this curve says little about '
                          'differences between settings.')
@@ -118,10 +121,10 @@ def stage_sentences(stage, output):
     if stage in ('compartmental', 'digital'):
         return curve_sentences(output)
     if stage == 'bayes':
-        return [output['signal_update_note'], output.get('adoption_fit_note') or 'An adoption curve was fitted to the '
-                'observed series the researcher supplied.']
+        return [output['signal_update_note'], fit_sentence(output)]
     if stage == 'rl':
-        return [f"Under the tool's fixed assumed lifts and costs, the top-ranked action is {output['top_action'].replace('_', ' ')}."]
+        return [f"Under the tool's fixed assumed lifts and costs, the top-ranked action is {output['top_action'].replace('_', ' ')}. "
+                'The order is set by built-in constants, not by the evidence.']
     if stage == 'regional':
         return [output['note']]
     if stage == 'graph':
@@ -152,13 +155,39 @@ def _fastest_day(trajectory):
     return int(round(max(steps)[1])) if steps else None
 
 
+def _rules_sentence(last):
+    """The evidence + rules band, so the evidence-only band is never read as the whole uncertainty."""
+    if 'rules_lower' not in last:
+        return 'It does not include doubt about the model\'s own rules, which are assumptions.'
+    return (f"Letting the word-of-mouth and stop rates (hand-set rules) also be half to double their values gives an "
+            f"evidence + rules band of {_num(last['rules_lower'])} to {_num(last['rules_upper'])} at the end; more notes "
+            'narrow the evidence band but not this one.')
+
+
+def fit_sentence(output):
+    """Says 'fitted' only when the bayes stage actually fitted a curve."""
+    fit = output.get('adoption_fit')
+    if fit and fit.get('status') == 'fitted':
+        text = (f"An adoption curve (Bass diffusion with discontinuance) was fitted to the {fit['points']} observed values you "
+                f"supplied by least squares; residual RMSE {_num(fit['rmse'], 3)}.")
+        if fit.get('assumptions'):
+            text += ' Assumed: ' + '; '.join(fit['assumptions']) + '.'
+        text += (' Its parameters are identifiable from these data.' if fit.get('identifiable') else
+                 ' Its parameters are not all identifiable from these data: many parameter sets fit about as well, so read '
+                 'the curve, not the parameter values.')
+        return text + (' This curve is a separate, simpler model: it does not recalibrate the digital twin, whose rates '
+                       'are still the tool\'s hand-set rules.')
+    return output.get('adoption_fit_note') or 'No adoption curve was fitted.'
+
+
 def _curve_story(output, intro):
     rows = output['trajectory']
     initial, final, day = round(rows[0]['adoption'], 4), final_adoption(rows), int(round(rows[-1]['day']))
     fastest = _fastest_day(rows)
-    timing = 'at the start' if fastest is not None and fastest <= 5 else f'around day {fastest}'
-    text = (f'{intro} In this illustrative model, adoption starts at {initial} and is {final} at day {day} '
-            f'(0 means nobody, 1 means everyone); it grows fastest {timing}.')
+    timing = 'at the start' if fastest is not None and fastest <= 5 else f'around model day {fastest}'
+    text = (f'{intro} In this illustrative model, adoption starts at {initial} and is {final} at model day {day} '
+            f'(0 means nobody, 1 means everyone); it grows fastest {timing}. Model days are not calibrated to calendar '
+            'time.')
     if final >= SATURATED:
         text += (' Because it ends close to 1.0, the curve has run out of room: it cannot show differences between '
                  'settings, and a shorter time horizon would show more.')
@@ -209,8 +238,8 @@ def explanation(stage, output, journey):
         last, notes = output['trajectory'][-1], len(accepted_records(journey))
         return text + (f" Its band runs from {_num(last['adoption_lower'])} to {_num(last['adoption_upper'])} at the end "
                        f"(10th to 90th percentile): how far the curve moves when trust and barrier vary as much as "
-                       f"{notes} accepted note{'s' if notes != 1 else ''} allow. It does not include doubt about the "
-                       'model\'s own rules, which are assumptions.') + (
+                       f"{notes} accepted note{'s' if notes != 1 else ''} allow (wider when the notes disagree). "
+                       + _rules_sentence(last)) + (
                            ' Sensitivity analysis: ' + ' '.join(output['sensitivity']['sentences']) if output.get('sensitivity') else '')
     if stage == 'agents':
         net = output['assumptions']['network']
@@ -239,19 +268,24 @@ def explanation(stage, output, journey):
         return _curve_story(output, f"You reported an observed adoption of {fb['observed_adoption']}, a trust change of "
                                     f"{fb['trust_shift']} and a barrier change of {fb['barrier_shift']}. The digital twin "
                                     'restarted the model from your observed adoption and shifted the scores by your '
-                                    'observations.') + ' One observed level does not fit the model to reality.'
+                                    'observations.') + ' ' + _rules_sentence(output['trajectory'][-1]) + (
+                                    ' One observed level does not fit the model to reality.')
     if stage == 'bayes':
-        text = (f"The signal update combined the tool's starting assumptions with the keyword scores, counted as "
-                f"{output['pseudo_trials']} pseudo-observations (a tool convention). Trust is now {_num(output['trust_mean'], 4)} "
-                f"and barrier {_num(output['barrier_mean'], 4)}; later stages use these values.")
-        return text + (' An adoption curve was also fitted to the series you supplied.' if output.get('adoption_fit') else
-                       ' No adoption curve was fitted, because you gave no observed series over time.')
+        trials = output.get('effective_trials') or {}
+        text = (f"The signal update combined the tool's starting assumptions with the note scores, which counted as "
+                f"{_num(trials.get('trust'), 1)} (trust) and {_num(trials.get('barrier'), 1)} (barrier) observations: fewer "
+                f"when the notes disagree, at most 12 per note (a tool convention). Trust is now {_num(output['trust_mean'], 4)} "
+                f"(SD {_num(output.get('trust_sd'), 3)}) and barrier {_num(output['barrier_mean'], 4)} (SD "
+                f"{_num(output.get('barrier_sd'), 3)}); later stages use these values. The SDs cover note-to-note spread, "
+                'not reader error.')
+        return text + ' ' + fit_sentence(output)
     if stage == 'rl':
         ranking = '; '.join(f"{i}. {r['action'].replace('_', ' ')} ({_num(r['score'], 4)})" for i, r in enumerate(output['ranking'], 1))
         return (f"Under the tool's fixed assumed lifts and costs, the actions rank: {ranking}. Each score is "
                 f"{output['formula']}, using trust {_num(output['trust_used'], 4)} and barrier {_num(output['barrier_used'], 4)}. "
-                'No data estimated these lifts and costs, so the ranking restates the assumptions; it is not advice '
-                'on what to do.')
+                'The trust and barrier terms add the same amount to every action, so this order is set by built-in '
+                'constants, not by your evidence: different notes would give the same order. No data estimated these '
+                'lifts and costs; it is not advice on what to do.')
     if stage == 'regional':
         rows = '; '.join(f"{r['region']}: {r['count']} record(s), trust {r['trust']}, barrier {r['barrier']}, rule of thumb: "
                          f"{r['rule_of_thumb'].split(' (')[0]}" for r in output['rows'])
@@ -280,11 +314,14 @@ def explanation(stage, output, journey):
         return text
     if stage == 'policy':
         summary, grade = output['summary'], output['evidence_grade']
+        warnings = ' '.join(grade.get('warnings') or [])
         return (f"The draft brings together {summary['accepted_records']} accepted and {summary['rejected_records']} rejected "
-                f"record(s); evidence grade {grade['grade']} ({grade['readiness'].replace('_', ' ')}), which depends only on "
-                f"the number of records and encoder confidence; the twin's final adoption of {_num(summary['final_twin_adoption'], 4)} "
-                f"({summary['twin_model']} model); and {summary['top_ranked_action_under_assumptions'].replace('_', ' ')} as the "
-                "top-ranked action under the tool's assumptions. It is a draft of options for your team to discuss, not "
+                f"record(s) from {grade.get('distinct_sites', '?')} place(s); evidence grade {grade['grade']} "
+                f"({grade['readiness'].replace('_', ' ')}), which depends only on the number of records and places and on "
+                f"encoder confidence. {warnings + ' ' if warnings else ''}The twin's final adoption is "
+                f"{_num(summary['final_twin_adoption'], 4)} at the last model day ({summary['twin_model']} model, uncalibrated "
+                f"time); and {summary['top_ranked_action_under_assumptions'].replace('_', ' ')} is the top-ranked action under "
+                "the tool's built-in constants, not the evidence. It is a draft of options for your team to discuss, not "
                 'recommendations.')
     return ''
 

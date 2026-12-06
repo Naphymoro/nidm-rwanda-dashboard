@@ -142,6 +142,10 @@ def why_not_sent(record, scan):
         return 'permission unconfirmed: only research_use or synthetic records are sent to Claude'
     if scan.get('pii_flags'):
         return 'personal-data flag (' + ', '.join(scan['pii_flags']) + '): kept offline'
+    if scan.get('sensitive_flags'):
+        return 'sensitive-category flag (' + ', '.join(scan['sensitive_flags']) + '): kept offline'
+    if scan.get('injection_flags'):
+        return 'instruction-like text (' + ', '.join(scan['injection_flags']) + '): kept offline'
     return None
 
 

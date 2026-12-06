@@ -147,7 +147,9 @@ class NetworkModelTests(unittest.TestCase):
         base = run_digital_twin(ModelMode.hybrid, 60, {**PEER_LED, 'intervention_strength': 0.5})
         comp = run_digital_twin(ModelMode.compartmental, 60, {**PEER_LED, 'intervention_strength': 0.5})
         net = run_network_model(60, {**PEER_LED, 'intervention_strength': 0.5})
-        self.assertAlmostEqual(base[-1]['adoption'], 0.55 * comp[-1]['adoption'] + 0.45 * net[-1]['adoption'])
+        # The network's row i is the state after i + 1 steps; the hybrid lines it up with the population model's row d
+        # (after d steps, row 0 = the starting level), so model day 59 uses the network's row 58.
+        self.assertAlmostEqual(base[-1]['adoption'], 0.55 * comp[-1]['adoption'] + 0.45 * net[-2]['adoption'])
         self.assertGreater(net[-1]['adoption'], run_network_model(60, PEER_LED)[-1]['adoption'])
 
 

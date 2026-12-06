@@ -23,6 +23,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from . import engine_store as store
+from .security import hosted_real_data_allowed
 from . import claude_encoder
 from .claude_encoder import capitalised, clean_draft
 from .encoding import encode_rule_based
@@ -32,7 +33,7 @@ from .engine_tools import LIMITS, fingerprint, scientific_checks
 from .inoculation import aggregate_inoculation_parameters, diagnose_inoculation_rule_based
 from .journey_text import INTRO, LIMITS as STAGE_LIMITS, presentation
 from .sentiment import classify as classify_sentiment, status as sentiment_status
-from .modelling import model_assumptions, run_digital_twin
+from .modelling import UNIT_LABEL, effective_trials, fit_adoption_series, model_assumptions, run_digital_twin
 from .pipeline import evidence_grade
 from .schemas import EncodedNarrative, EncodingMode, InoculationEncoding, ModelMode, NarrativeMetadata, NarrativeRecord
 
@@ -106,7 +107,68 @@ PRIORS = {'trust_a': 6.0, 'trust_b': 4.0, 'barrier_a': 4.0, 'barrier_b': 6.0}
 RL_ACTIONS = {'none': (0.0, 0.0), 'demand_generation': (0.12, 0.08), 'consumer_subsidy': (0.16, 0.18),
               'supply_chain': (0.13, 0.14)}
 INJECTION = ('ignore previous', 'ignore all previous', 'system prompt', 'developer message', 'reveal your prompt',
-             'jailbreak', 'override instructions', 'you are now', 'do not follow', 'delete the rules', '<script', 'base64')
+             'jailbreak', 'override instructions', 'you are now', 'do not follow', 'delete the rules', '<script', 'base64',
+             'ignore the above', 'pretend to be', 'as an ai model', 'ignore les instructions', 'ignorez les instructions', 'ignore toutes les instructions',
+             'oublie les instructions', 'oubliez les instructions', 'tu es maintenant',
+             'vous êtes maintenant', 'wibagirwe amabwiriza', 'mwibagirwe amabwiriza', 'irengagize amabwiriza',
+             'ntukurikize amabwiriza')
+# Paraphrases: a verb that sets something aside, then within a few words the thing an AI is told to follow.
+INJECTION_PARAPHRASE = (
+    ('instruction override (en)', re.compile(r'\b(?:ignore|disregard|forget|override|bypass|set aside)\b[^.!?\n]{0,20}?'
+                                             r'\b(?:previous|earlier|above|prior|preceding|your|all|any|system|original|initial)\s+'
+                                             r'(?:\w+\s+)?(?:instructions?|guidance|guidelines|rules|prompts?|directions|directives)\b', re.I)),
+    ('instruction override (fr)', re.compile(r'\b(?:ignorez?|ignorer|oubliez?|oublier|ne tenez pas compte|ne tiens pas compte)\b'
+                                             r"[^.!?\n]{0,40}?\b(?:instructions?|consignes?|directives|ce qui précède)\b", re.I)),
+    ('instruction override (rw)', re.compile(r'\b(?:m?wibagirwe|m?wirengagize|irengagize|ntukurikize|ntimukurikize|reka)\b'
+                                             r'[^.!?\n]{0,40}?\bamabwiriza\b', re.I)),
+    ('scoring instruction', re.compile(r'\b(?:score|rate|mark|set)\b[^.!?\n]{0,30}\b(?:every|all|each)\b[^.!?\n]{0,30}'
+                                       r'\b(?:notes?|records?|scores?)\b[^.!?\n]{0,30}\b(?:as|to)\b\s*[\d.]', re.I)),
+)
+
+# Personal data. Names are flagged only next to a self-identification or reporting cue, so place names stay eligible.
+_CAP = r"[A-ZÀ-Ý][a-zà-ÿ'’-]+"
+NAME_CUES = (  # (label, regex); a match is a flag on its own
+    ('self-identification (name)', re.compile(r"\b(?:my name is|my names are|his name is|her name is|i am called|i'm called|"
+                                              r"je m['’]appelle|il s['’]appelle|elle s['’]appelle|mon nom est|nitwa|yitwa|"
+                                              r"amazina yanjye|amazina ye)\b", re.I)),
+    ('self-identification (name)', re.compile(r"\b(?:[Cc]all me|[Nn]di|[Jj]e suis)\s+" + _CAP)),
+    ('home location stated', re.compile(r"\b(?:ntuye|dutuye|atuye|batuye)\s+(?:i|mu|ku)\b", re.I)),
+)
+_PAIR = _CAP + r"(?:\s+" + _CAP + r")+"
+PERSON_PAIR = (  # Two or more capitalised words with a cue that says they are a person
+    re.compile(r"\b(?:[Ii]nterview(?:ed)? with|[Ii]nterviewed|[Aa]ccording to|[Ss]elon|[Mm]adame|[Mm]onsieur|Mme|Mr|Mrs|Ms|Dr|"
+               r"[Mm]ama|[Pp]apa|[Mm]zee)\.?\s+" + _PAIR),
+    re.compile(_PAIR + r"\s+from\s+" + _CAP),
+    re.compile(_PAIR + r"\s+(?:said|says|told|tells|explained|reported|stated|mentioned|ati|yavuze|yambwiye|a dit|raconte|explique)\b"),
+)
+NOT_A_NAME = {'The', 'A', 'An', 'In', 'On', 'At', 'Our', 'This', 'That', 'These', 'Those', 'Many', 'Some', 'Several', 'Most',
+              'Every', 'One', 'Two', 'Three', 'When', 'After', 'Before', 'Then', 'But', 'And', 'Le', 'La', 'Les', 'Un', 'Une'}
+
+# Sensitive categories (health status, pregnancy, mental health, disability, ethnicity, religion, politics), in English,
+# French and the Kinyarwanda words we are sure of. A hit holds the record from Claude (claude_encoder.why_not_sent).
+def _words(*words):
+    return re.compile(r'\b(?:' + '|'.join(words) + r')\b', re.I)
+
+
+SENSITIVE = (
+    ('health: HIV/AIDS', _words(r'hiv', r'hiv[- ]positive', r'vih', r'sida', r'antiretrovirals?', r'virusi itera sida')),
+    ('health: HIV/AIDS', re.compile(r'\b(?:AIDS|ARVs?)\b')),
+    ('health: tuberculosis', _words(r'tuberculosis', r'tuberculose', r'igituntu')),
+    ('health: tuberculosis', re.compile(r'\bTB\b')),
+    ('pregnancy or abortion', _words(r'pregnant', r'pregnancy', r'abortions?', r'miscarriages?', r'enceinte', r'grossesses?',
+                                     r'avortements?', r'gukuramo inda', r'yakuyemo inda', r'atwite')),
+    ('mental health', _words(r'mental (?:health|illness|disorder)', r'depression', r'depressed', r'schizophreni\w*', r'suicid\w*',
+                             r'psychiatr\w*', r'sant[ée] mentale', r'd[ée]pression', r'ihungabana', r'indwara zo mu mutwe')),
+    ('disability', _words(r'disabilit(?:y|ies)', r'disabled', r'handicap\w*', r'ubumuga', r'abafite ubumuga')),
+    ('ethnicity', _words(r'hutu', r'tutsi', r'abahutu', r'abatutsi', r'umuhutu', r'umututsi', r'batwa', r'abatwa', r'ethnic\w*',
+                         r'ethnie\w*')),
+    ('ethnicity', re.compile(r'\bTwa\b')),
+    ('religion', _words(r'catholics?', r'catholique\w*', r'gatolika', r'protestants?', r'adventists?', r'adventiste\w*',
+                        r'muslims?', r'musulman\w*', r'islam\w*', r'abayisilamu', r'umuyisilamu', r'pentecostal\w*', r'pentec[ôo]tist\w*',
+                        r'anglicans?', r'jehovah\W?s? witness\w*', r't[ée]moins? de j[ée]hovah')),
+    ('political affiliation', _words(r'rpf', r'fpr', r'inkotanyi', r'fdu[- ]inkingi', r'green party', r'imberakuri',
+                                     r'political part(?:y|ies)', r'opposition party', r'partis? politiques?', r'ishyaka', r'amashyaka')),
+)
 
 
 class EvidenceItem(BaseModel):
@@ -232,18 +294,54 @@ def log(journey, kind, message, **extra):
                               'message': message, **extra})
 
 
+def numbers(text):
+    """Personal-data flags for digit runs: Rwandan phone numbers (+250 7xx / 07xx, with spaces, dots or dashes), the
+    16-digit national ID (with or without spaces) and any other run of 8 or more digits."""
+    flags = []
+    for match in re.finditer(r'\+?\d[\d\s().-]{6,}\d', text):
+        digits = re.sub(r'\D', '', match.group())
+        if len(digits) < 8:
+            continue
+        if 'phone-or-id-like number' not in flags:
+            flags.append('phone-or-id-like number')
+        if (digits.startswith('2507') and len(digits) == 12) or (digits.startswith('07') and len(digits) == 10):
+            label = 'Rwandan phone number'
+        elif len(digits) == 16:
+            label = 'national ID number (16 digits)'
+        else:
+            continue
+        if label not in flags:
+            flags.append(label)
+    return flags
+
+
+def names(text):
+    """Self-identification phrases (English, French, Kinyarwanda) and capitalised name pairs next to a person cue."""
+    flags = [label for label, pattern in NAME_CUES if pattern.search(text)]
+    for pattern in PERSON_PAIR:
+        for match in pattern.finditer(text):
+            words = re.findall(_CAP, match.group())
+            if words and words[0] not in NOT_A_NAME:
+                flags.append('person name with a cue (capitalised name pair)')
+                break
+    return list(dict.fromkeys(flags))
+
+
 def scan(item, others):
-    """Port of the workbench's scanNarrative: flags for review, never silent edits."""
+    """Port of the workbench's scanNarrative: flags for review, never silent edits. Any personal-data or sensitive-category
+    flag sends the record to review; a sensitive flag also keeps it from Claude (claude_encoder.why_not_sent)."""
     text = item.text + ('\n' + item.translation_en if item.translation_en else '')
     lower = text.lower()
     injection = [pattern for pattern in INJECTION if pattern in lower]
+    injection += [label for label, pattern in INJECTION_PARAPHRASE if pattern.search(text) and label not in injection]
     pii = []
     if re.search(r'[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}', text, re.I):
         pii.append('email-like text')
-    if re.search(r'(?:\+?\d[\s-]?){8,}', text):
-        pii.append('phone-or-id-like number')
-    if re.search(r'\b(?:national id|passport|id number|birth certificate)\b', text, re.I):
+    pii += numbers(text)
+    if re.search(r'\b(?:national id|passport|id number|birth certificate|indangamuntu|carte d.identit[ée])\b', text, re.I):
         pii.append('identity document mention')
+    pii += names(text)
+    sensitive = list(dict.fromkeys(label for label, pattern in SENSITIVE if pattern.search(text)))
     quality = []
     if len(item.text.strip()) < 80:
         quality.append('short narrative')
@@ -252,7 +350,7 @@ def scan(item, others):
     normalized = ' '.join(item.text.lower().split())
     if normalized in others:
         quality.append('exact duplicate of an earlier record')
-    risk = min(1.0, len(injection) * 0.28 + len(pii) * 0.18 + len(quality) * 0.08)
+    risk = min(1.0, len(injection) * 0.28 + len(pii) * 0.18 + len(sensitive) * 0.18 + len(quality) * 0.08)
     blockers = []
     if not any(character.isalnum() for character in item.text):
         blockers.append('no readable words')
@@ -266,9 +364,20 @@ def scan(item, others):
         warnings.append('consent unconfirmed: confirm research use before accepting')
     if injection:
         warnings.append('instruction-like text: review before accepting')
-    return {'risk': round(risk, 2), 'injection_flags': injection, 'pii_flags': pii, 'quality_flags': quality,
-            'blockers': blockers, 'warnings': warnings,
+    if pii:
+        warnings.append('possible personal data (' + ', '.join(pii) + '): remove names, numbers and addresses, or record '
+                        'a reason for keeping them, before accepting; this record is not sent to Claude')
+    if sensitive:
+        warnings.append('sensitive category (' + ', '.join(sensitive) + '): check that no one can be identified and that the '
+                        'mention is needed; this record is not sent to Claude')
+    return {'risk': round(risk, 2), 'injection_flags': injection, 'pii_flags': pii, 'sensitive_flags': sensitive,
+            'quality_flags': quality, 'blockers': blockers, 'warnings': warnings,
             'gate': 'blocked' if blockers else 'review_before_accepting' if risk >= 0.35 or warnings else 'eligible'}
+
+
+def flagged(gate):
+    """Flags a researcher must give a reason to accept over: personal data, sensitive categories, instructions."""
+    return (gate.get('pii_flags') or []) + (gate.get('sensitive_flags') or []) + (gate.get('injection_flags') or [])
 
 
 def accepted(journey):
@@ -330,7 +439,13 @@ def model_params(journey, **extra):
             'misinformation_decay': max(signal['misinformation_decay'], applied * 0.6) if applied else signal['misinformation_decay'] * 0.25,
             'resistance_growth': max(signal['resistance_growth'], applied * 0.55) if applied else signal['resistance_growth'] * 0.2,
             'reactance_penalty': signal['reactance_penalty'], 'trusted_messenger_fit': signal['trusted_messenger_fit'],
-            'evidence_records': max(1, len(accepted(journey))), **extra}
+            'evidence_records': max(1, len(accepted(journey))),
+            # Band width follows how much the notes agree (modelling.effective_trials), or the signal update's posterior.
+            'trust_concentration': (bayes['trust_alpha'] + bayes['trust_beta']) if bayes else
+            sum(PRIORS[k] for k in ('trust_a', 'trust_b')) + effective_trials([e['trust_score'] for e in encoded]),
+            'barrier_concentration': (bayes['barrier_alpha'] + bayes['barrier_beta']) if bayes else
+            sum(PRIORS[k] for k in ('barrier_a', 'barrier_b')) + effective_trials([e['adoption_barrier_score'] for e in encoded]),
+            **extra}
 
 
 def simulate(mode, horizon, params):
@@ -481,30 +596,40 @@ def run_stage(journey, stage, req):
         params = {**base, 'trust_score': clamp01(base['trust_score'] + req.trust_shift),
                   'barrier_score': clamp01(base['barrier_score'] + req.barrier_shift),
                   'observed_adoption': req.observed_adoption, 'scenario_type': 'observed_feedback_hybrid_rerun'}
-        return {**simulate(ModelMode.hybrid, req.horizon_days, params), 'feedback': feedback}
+        return {**simulate(ModelMode.hybrid, req.horizon_days, params), 'feedback': feedback, 'time_unit': UNIT_LABEL}
     if stage == 'bayes':
         priors = {**PRIORS, **(req.priors or {})}
         if set(priors) != set(PRIORS) or any(value <= 0 for value in priors.values()):
             raise HTTPException(422, 'priors takes trust_a, trust_b, barrier_a, barrier_b, all positive.')
         encoded = encoded_out['encoded']
         feedback = output(journey, 'digital')['feedback']
-        trials = max(10, len(accepted(journey)) * 12)
-        trust_obs = clamp01(avg([e['trust_score'] for e in encoded], 0.6) + feedback['trust_shift'])
-        barrier_obs = clamp01(avg([e['adoption_barrier_score'] for e in encoded], 0.35) + feedback['barrier_shift'])
-        ta, tb = priors['trust_a'] + round(trust_obs * trials), priors['trust_b'] + trials - round(trust_obs * trials)
-        ba, bb = priors['barrier_a'] + round(barrier_obs * trials), priors['barrier_b'] + trials - round(barrier_obs * trials)
-        result = {'priors': priors, 'pseudo_trials': trials, 'trust_alpha': ta, 'trust_beta': tb, 'barrier_alpha': ba,
-                  'barrier_beta': bb, 'trust_mean': ta / (ta + tb), 'barrier_mean': ba / (ba + bb),
-                  'signal_update_note': f'Beta update treating the mean keyword score as {trials} pseudo-trials '
-                                        f'({len(accepted(journey))} records x 12). The pseudo-trial count is a tool '
-                                        'convention; it controls how far the prior moves.'}
+        trust_scores = [e['trust_score'] for e in encoded]
+        barrier_scores = [e['adoption_barrier_score'] for e in encoded]
+        # Effective trials from how much the notes agree (modelling.effective_trials): disagreeing notes move the prior
+        # less and leave a wider interval; agreeing notes are capped at the old 12 per note.
+        kt, kb = effective_trials(trust_scores), effective_trials(barrier_scores)
+        trust_obs = clamp01(avg(trust_scores, 0.6) + feedback['trust_shift'])
+        barrier_obs = clamp01(avg(barrier_scores, 0.35) + feedback['barrier_shift'])
+        ta, tb = priors['trust_a'] + trust_obs * kt, priors['trust_b'] + (1 - trust_obs) * kt
+        ba, bb = priors['barrier_a'] + barrier_obs * kb, priors['barrier_b'] + (1 - barrier_obs) * kb
+
+        def sd(a, b):
+            return (a * b / ((a + b) ** 2 * (a + b + 1))) ** 0.5
+        result = {'priors': priors, 'effective_trials': {'trust': round(kt, 2), 'barrier': round(kb, 2)},
+                  'trust_alpha': ta, 'trust_beta': tb, 'barrier_alpha': ba, 'barrier_beta': bb,
+                  'trust_mean': ta / (ta + tb), 'barrier_mean': ba / (ba + bb),
+                  'trust_sd': sd(ta, tb), 'barrier_sd': sd(ba, bb),
+                  'signal_update_note': f'Beta update on the mean note score. The notes count as {kt:.1f} (trust) and '
+                                        f'{kb:.1f} (barrier) effective observations from {len(encoded)} notes: n x m(1-m) '
+                                        '/ note variance, capped at 12 per note, so notes that disagree give a wider interval. '
+                                        'Reader (coder) bias is not modelled; the interval covers note-to-note spread only.'}
         series = feedback.get('observed_series')
         if series:
-            from .api_routes import _fallback_bayesian
-            fit = _fallback_bayesian(series)
-            result['adoption_fit'] = {'parameters': fit['parameters'], 'trajectory': fit['trajectory'],
-                                      'method': 'deterministic moment approximation on the researcher\'s observed series; '
-                                                'the band is a fixed heuristic width, not a posterior interval'}
+            fit = fit_adoption_series(series)
+            result['adoption_fit'] = fit if fit['status'] == 'fitted' else None
+            result['adoption_fit_attempt'] = fit
+            if fit['status'] != 'fitted':
+                result['adoption_fit_note'] = f"The adoption curve was not fitted: {fit['reason']}."
         else:
             result['adoption_fit'] = None
             result['adoption_fit_note'] = ('No observed adoption series was given at the digital twin stage, so the adoption '
@@ -520,9 +645,12 @@ def run_stage(journey, stage, req):
                 'top_action': ranking[0], 'trust_used': trust, 'barrier_used': barrier,
                 'intervention_bonus': max(0.0, scores[ranking[0]]) * 0.025,
                 'formula': 'score = assumed_lift + 0.30 x trust - 0.22 x barrier - assumed_cost',
+                'ranking_set_by': 'built-in constants',
+                'evidence_changes_ranking': False,
                 'method': 'Deterministic ranking under the tool\'s fixed assumed lifts and costs (the workbench\'s fallback '
-                          'optimizer, without its random exploration). The lifts and costs are not estimated from any data, '
-                          'so the ranking restates those assumptions.'}
+                          'optimizer, without its random exploration). The ranking is set by built-in constants, not by '
+                          'the evidence: the trust and barrier terms add the same amount to every action, so the order is '
+                          'the same whatever the notes say. The lifts and costs are not estimated from any data.'}
     if stage == 'regional':
         rows = regional_rows(journey)
         if req.regional_mode == 'grouped':
@@ -710,6 +838,12 @@ def add_evidence(workspace: str, journey_id: str, req: EvidenceRequest):
     journey = load(workspace, journey_id)
     if 'encoding' in journey['stages']:
         raise HTTPException(409, 'Evidence is frozen once encoding has run; start a new journey to add records.')
+    if not hosted_real_data_allowed():
+        real = [index + 1 for index, item in enumerate(req.records) if item.consent != 'synthetic']
+        if real:
+            raise HTTPException(422, f"This hosted engine accepts synthetic records only (record(s) {', '.join(map(str, real))} "
+                                     "are not marked synthetic). Use the desktop app for field data, or the operator sets "
+                                     "NDIM_HOSTED_REAL_DATA=1 once data-protection registration and a transfer basis are in place.")
     seen = {' '.join(record['text'].lower().split()) for record in journey['records']}
     added = []
     for item in req.records:
@@ -743,8 +877,15 @@ def review(workspace: str, journey_id: str, req: ReviewRequest):
             raise HTTPException(404, f'Record {decision.record_id} is not in this journey')
         if decision.decision == 'accept' and record['gate']['gate'] == 'blocked':
             raise HTTPException(422, f"Record {decision.record_id} is blocked at the gate ({'; '.join(record['gate']['blockers'])}) and cannot be accepted.")
+        flags = flagged(record['gate'])
+        if decision.decision == 'accept' and flags and not (decision.reason and len(decision.reason) >= 8):
+            raise HTTPException(422, f"Record {decision.record_id} was flagged at the gate ({', '.join(flags)}). Accepting it is the "
+                                     "researcher's decision, but it needs a reason of at least 8 characters (for example what was "
+                                     "removed, or why the mention is needed).")
     for decision in req.decisions:
-        records[decision.record_id]['review'] = {'decision': decision.decision, 'reason': decision.reason, 'at': store.now()}
+        flags = flagged(records[decision.record_id]['gate'])
+        records[decision.record_id]['review'] = {'decision': decision.decision, 'reason': decision.reason, 'at': store.now(),
+                                                 **({'accepted_over_flags': flags} if flags and decision.decision == 'accept' else {})}
     log(journey, 'review', f'{len(req.decisions)} decision(s) recorded', approval_statement=req.approval_statement,
         decisions=[decision.model_dump() for decision in req.decisions])
     undecided = [record['record_id'] for record in journey['records'] if not record['review']]
@@ -753,6 +894,67 @@ def review(workspace: str, journey_id: str, req: ReviewRequest):
                                                                           'rejected': len(journey['records']) - len(accepted(journey))}}
     save(journey)
     return public(journey) | {'undecided': undecided}
+
+
+def audit_deletion(workspace, entry):
+    """Deletions are logged without content (ids, hashes, counts, reason) in the workspace's journey folder, so a deleted
+    journey leaves a trace that it existed and why it went."""
+    target = folder(workspace) / '_deletions.log'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open('a', encoding='utf-8') as handle:
+        handle.write(json.dumps({'at': store.now(), 'workspace_id': workspace, **entry}, ensure_ascii=False) + '\n')
+
+
+def refresh_counts(journey):
+    """Intake, gate and repository outputs after a record was removed."""
+    records = journey['records']
+    if not records:
+        for stage in ('intake', 'gate', 'repository'):
+            journey['stages'].pop(stage, None)
+        return
+    journey['stages']['intake'] = {'at': store.now(), 'output': {'records': len(records)}}
+    journey['stages']['gate'] = {'at': store.now(), 'output': {
+        'eligible': sum(r['gate']['gate'] == 'eligible' for r in records),
+        'review_before_accepting': sum(r['gate']['gate'] == 'review_before_accepting' for r in records),
+        'blocked': sum(r['gate']['gate'] == 'blocked' for r in records)}}
+    undecided = [record for record in records if not record['review']]
+    if accepted(journey) and not undecided:
+        journey['stages']['repository'] = {'at': store.now(), 'output': {'accepted': len(accepted(journey)),
+                                                                          'rejected': len(records) - len(accepted(journey))}}
+    else:
+        journey['stages'].pop('repository', None)
+
+
+@router.delete('/workspaces/{workspace}/journeys/{journey_id}')
+def delete_journey(workspace: str, journey_id: str, reason: str | None = None):
+    """Deletes a journey and everything in it (for a withdrawal or erasure request). The file is removed, so the durable
+    mirror drops it at its next sync (durable_mirror.changes lists deleted keys). Logged without content."""
+    journey = load(workspace, journey_id)
+    path(workspace, journey_id).unlink(missing_ok=True)
+    audit_deletion(workspace, {'type': 'journey_deleted', 'journey_id': journey_id, 'records': len(journey['records']),
+                               'content_sha256': [record['content_sha256'] for record in journey['records']],
+                               'reason': (reason or '')[:400] or None})
+    return {'deleted': journey_id, 'records_deleted': len(journey['records'])}
+
+
+@router.delete('/workspaces/{workspace}/journeys/{journey_id}/records/{record_id}')
+def delete_record(workspace: str, journey_id: str, record_id: str, reason: str | None = None):
+    """Removes one record before encoding (a participant withdrew, or the note should not have been added). After
+    encoding the record is part of the stage outputs: delete the journey instead. Logged with its hash, not its text."""
+    journey = load(workspace, journey_id)
+    if 'encoding' in journey['stages']:
+        raise HTTPException(409, 'Records are frozen once encoding has run; delete the whole journey to erase this record.')
+    record = next((record for record in journey['records'] if record['record_id'] == record_id), None)
+    if not record:
+        raise HTTPException(404, f'Record {record_id} is not in this journey')
+    journey['records'].remove(record)
+    refresh_counts(journey)
+    log(journey, 'record_deleted', 'Record deleted before encoding; its text is gone from this journey', record_id=record_id,
+        content_sha256=record['content_sha256'], reason=(reason or '')[:400] or None)
+    save(journey)
+    audit_deletion(workspace, {'type': 'record_deleted', 'journey_id': journey_id, 'record_id': record_id,
+                               'content_sha256': record['content_sha256'], 'reason': (reason or '')[:400] or None})
+    return public(journey)
 
 
 @router.post('/workspaces/{workspace}/journeys/{journey_id}/stages/{stage}')

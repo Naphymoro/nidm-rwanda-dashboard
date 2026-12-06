@@ -28,6 +28,7 @@ const SKILLS = [
   {id:'evidence', name:'Evidence interpretation', desc:'Trust, barriers and narrative risks in the evidence'},
   {id:'scenario', name:'Scenario comparison', desc:'An intervention against a matched baseline'},
   {id:'sensitivity', name:'Sensitivity experiment', desc:'Sweep intervention strength across a grid'},
+  {id:'encoding', name:'Encoding & sentiment', desc:'Per-note trust, barrier, sentiment, misinformation risk and rumour stance, with the words behind each score'},
 ];
 const DEFAULTS = {model:'compartmental', profile:'auto', horizon_days:90, intervention_strength:.3, initial_adoption:.1, narrative_influence:.38, language:'en', expertise:'guided'};
 const state = {workspace:'', threads:[], threadId:null, runs:[], messages:[], local:[], evidence:null, skill:'auto', lesson:null, pending:null,
@@ -299,6 +300,7 @@ function aiBlock(parts){
       body.append(toolChip(call.name,result?(result.content.includes('"error"')&&!result.meta?'err':'done'):'done',toolLabel(call)));
       const meta=result?.meta||{};
       if(meta.library)body.append(refs(meta.library));
+      if(meta.encoding)body.append(encodingTable(meta.encoding));
       if(meta.journey&&result.id===state.journeyAnchor)body.append(journeyCard());
       if(meta.run_id&&!meta.reference){const run=state.runs.find(item=>item.run_id===meta.run_id);if(run)body.append(runCard(run));}
     }
@@ -307,7 +309,7 @@ function aiBlock(parts){
   if(last)body.append(feedbackBar(last));
   return el('div',{class:'msg ai'},avatar(),body);
 }
-const TOOL_LABELS={plan_experiment:'Planned an experiment',get_run:'Read experiment results',compare_runs:'Compared experiments',list_runs:'Listed experiments',search_library:'Searched the library',read_library:'Read the library',list_lessons:'Listed guided labs',
+const TOOL_LABELS={plan_experiment:'Planned an experiment',get_run:'Read experiment results',compare_runs:'Compared experiments',list_runs:'Listed experiments',search_library:'Searched the library',read_library:'Read the library',list_lessons:'Listed guided labs',encode_evidence:'Encoded the notes',
   propose_journey:'Proposed a journey',propose_journey_records:'Filled the evidence form',journey_status:'Read the journey',run_journey_stage:'Ran a journey stage'};
 function toolLabel(call){
   const a=call.arguments||{};
@@ -320,6 +322,136 @@ function toolChip(name,status,label){
   return el('div',{class:'tool-chip'+(status==='err'?' err':''),'data-tool':name},mark,el('span',{text:label}));
 }
 function refs(items){return el('div',{class:'refs'},items.map(item=>el('button',{type:'button',class:'ref',title:'Open in the Library',onclick:()=>openSection(item.id)},icon('book'),`${item.source}: ${item.title}`)));}
+
+// ---------- Encoding & sentiment skill (read-only keyword reading of the notes) ----------
+const ENC_LISTS={trust_positive:'trust',trust_negative:'distrust',messenger:'messenger',affordability:'cost',fuel_access:'fuel access',safety:'safety',habit:'habit',
+  health:'health',social:'social',misinformation:'rumour',rumour_rejected:'rumour rejected',rumour_endorsed:'rumour endorsed',positive_stance:'benefit',
+  negative_stance:'refusal',feeling_positive:'good feeling',feeling_negative:'bad feeling',local_grounding:'place',not_counted:'not counted'};
+const encNum=value=>typeof value==='number'&&Number.isFinite(value)?value.toFixed(2):'—';
+function encWords(row){
+  const matched=row.matched||{};
+  return Object.entries(matched).filter(([,words])=>words?.length).map(([name,words])=>`${ENC_LISTS[name]||human(name)}: ${[...new Set(words)].join(', ')}`).join('\n')||'No listed words matched.';
+}
+function encDetail(row){
+  const s=row.sentiment||{}, parts=[];
+  if(row.excerpt)parts.push(el('p',{class:'enc-excerpt',text:'“'+row.excerpt+'”'}));
+  if(row.warning)parts.push(callout('warn','alert',row.warning));
+  const matched=Object.entries(row.matched||{}).filter(([,w])=>w?.length);
+  parts.push(el('div',{class:'enc-words'},matched.length?matched.map(([name,words])=>el('span',{class:'enc-chip'},el('b',{text:(ENC_LISTS[name]||human(name))+': '}),[...new Set(words)].join(', '))):el('span',{class:'muted',text:'No listed words matched: scores stay at their starting values.'})));
+  if(row.negated?.length)parts.push(el('div',{class:'muted',text:'Negated: '+row.negated.join('; ')}));
+  const ev=s.evidence||{};
+  parts.push(el('div',{class:'muted',text:`Sentiment ${s.label||'—'} ${encNum(s.score)} by ${s.method||'—'}`+((ev.positive||[]).length?` · positive words: ${ev.positive.join(', ')}`:'')+((ev.negative||[]).length?` · negative words: ${ev.negative.join(', ')}`:'')}));
+  if(s.agreement)parts.push(el('div',{class:'muted',text:`Methods ${s.agreement.agree?'agree':'disagree'}: `+Object.entries(s.agreement.labels||{}).map(([m,l])=>`${m} ${l}`).join(', ')}));
+  for(const r of row.rumours||[])parts.push(el('div',{class:'muted',text:`Rumour sentence (${r.stance}): “${r.sentence}”`+(r.cues?.length?` · cues: ${r.cues.join(', ')}`:'')}));
+  const c=row.claude;
+  if(c)parts.push(el('div',{class:'enc-claude'},c.sent?`Claude: trust ${encNum(c.trust)}, barrier ${encNum(c.barrier)}, sentiment ${encNum(c.sentiment)}, misinformation risk ${encNum(c.misinformation_risk)}, confidence ${encNum(c.confidence)}`+
+    (c.evidence&&Object.keys(c.evidence).length?' · quotes: '+Object.entries(c.evidence).map(([k,v])=>`${k} “${v}”`).join('; '):''):`Claude: not sent (${c.reason||'not allowed'})`));
+  return parts;
+}
+function encodingTable(enc){
+  const summary=enc?.summary||{}, rows=Array.isArray(enc?.rows)?enc.rows:[];
+  const card=el('div',{class:'run-card enc-card'});
+  card.append(el('div',{class:'skill-line'},el('span',{class:'skill'},icon('spark'),'Encoding & sentiment'),
+    el('span',{text:[`${rows.length} note${rows.length===1?'':'s'}`,summary.source,summary.sentiment_method&&('sentiment: '+summary.sentiment_method)].filter(Boolean).join(' · ')})));
+  const head=el('tr',{},['Note','Trust','Barrier','Sentiment','Misinfo risk','Rumour stance'].map(text=>el('th',{scope:'col',text})));
+  const body=el('tbody');
+  rows.forEach((row,index)=>{
+    const s=row.sentiment||{}, detail=el('tr',{class:'enc-detail',hidden:true},el('td',{colspan:'6'},encDetail(row)));
+    const disagree=s.agreement&&!s.agreement.agree;
+    const main=el('tr',{class:'enc-row',tabindex:'0',title:encWords(row)+'\n(click for details)','aria-expanded':'false'},
+      el('td',{},el('span',{class:'enc-note',text:row.note||`note ${index+1}`}),row.place?el('small',{class:'muted',text:' '+row.place}):null,row.warning?el('span',{class:'enc-warn',title:row.warning,text:' ⚠'}):null),
+      el('td',{text:encNum(row.trust)}),el('td',{text:encNum(row.barrier)}),
+      el('td',{},el('span',{class:'enc-sent '+(s.label||'neutral'),text:`${s.label||'—'} ${encNum(s.score)}`}),disagree?el('span',{class:'enc-warn',title:'Methods disagree: '+Object.entries(s.agreement.labels||{}).map(([m,l])=>`${m} ${l}`).join(', '),text:' ≠'}):null),
+      el('td',{text:encNum(row.misinformation_risk)}),el('td',{text:human(row.rumour_stance||'none')}));
+    const toggle=()=>{detail.hidden=!detail.hidden;main.setAttribute('aria-expanded',String(!detail.hidden));};
+    main.addEventListener('click',toggle);
+    main.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();toggle();}});
+    body.append(main,detail);
+  });
+  card.append(el('div',{class:'enc-scroll'},el('table',{class:'enc-table'},el('thead',{},head),body)));
+  const mean=summary.mean||{}, counts=summary.sentiment_counts||{};
+  if(rows.length>1)card.append(el('div',{class:'muted enc-foot',text:`Mean trust ${encNum(mean.trust)}, barrier ${encNum(mean.barrier)}, misinformation risk ${encNum(mean.misinformation_risk)} · sentiment ${counts.positive??0} positive, ${counts.neutral??0} neutral, ${counts.negative??0} negative`}));
+  if(summary.claude?.requested&&!summary.claude.available)card.append(el('div',{class:'muted enc-foot',text:'Claude was asked for but is not available: '+(summary.claude.reason||'')}));
+  if(summary.truncated)card.append(el('div',{class:'muted enc-foot',text:summary.truncated}));
+  card.append(el('div',{class:'muted enc-foot',text:'Keyword interpretations, not measurements. Nothing was saved. Hover a row for the matched words; click it for the evidence.'}));
+  return card;
+}
+async function encodeDirect(text){
+  if(!state.evidence&&!state.journey){
+    pushLocal({role:'user',text});
+    pushLocal({role:'ai',text:'Add the notes to encode first (the + button: upload, paste or the sample field notes), or start a journey and add records.',actions:evidenceActions()});
+    return;
+  }
+  pushLocal({role:'user',text});
+  const waiting={role:'ai',typing:true};pushLocal(waiting);
+  try{
+    const ev=state.evidence?{text:state.evidence.text,name:state.evidence.name,consent:state.evidence.consent}:null;
+    const body=await api(threadURL(state.threadId||newId())+'/encoding',{method:'POST',body:JSON.stringify({evidence:ev})});
+    Object.assign(waiting,{typing:false,node:encodingTable({summary:body.summary,rows:body.rows})});
+  }catch(err){Object.assign(waiting,{typing:false,tone:'error',text:err.message});}
+  renderMessages();scrollToEnd();
+}
+
+// ---------- Sandbox: a hypothetical counterfactual, never shown as an observed result ----------
+const sbTrajectory=value=>Array.isArray(value)?value:Array.isArray(value?.trajectory)?value.trajectory:[];
+const sbPoint=point=>typeof point==='number'?point:(point?.adoption??point?.value??point?.adopters??null);
+const sbFinal=value=>{
+  if(typeof value?.final?.adoption==='number')return value.final.adoption;
+  if(typeof value?.final_adoption==='number')return value.final_adoption;
+  const t=sbTrajectory(value);const last=t.length?sbPoint(t[t.length-1]):null;return typeof last==='number'?last:null;
+};
+const sbText=item=>{
+  if(typeof item==='string')return item;
+  if(item?.parameter&&item?.name)return `${human(item.name)}: ${item.parameter} ${item.operation||''} ${item.value??''}`.replace(/\s+/g,' ').trim()+(item.rationale?` (${item.rationale})`:'');
+  const text=item?.text||item?.message||item?.claim||item?.title||JSON.stringify(item);
+  return (item?.target?`[${item.target}${item.messenger?', via '+item.messenger:''}] `:'')+text;
+};
+function sbChart(base,alt){
+  const a=sbTrajectory(base).map(sbPoint), b=sbTrajectory(alt).map(sbPoint);
+  if(!a.length&&!b.length)return null;
+  const W=320,H=90,n=Math.max(a.length,b.length,2),all=[...a,...b].filter(v=>typeof v==='number'),max=Math.max(...all,0.01);
+  const path=values=>values.map((v,i)=>typeof v==='number'?`${i?'L':'M'}${(i/(n-1)*W).toFixed(1)},${(H-v/max*H).toFixed(1)}`:'').join(' ');
+  const svg=svgNode('svg',{viewBox:`0 0 ${W} ${H}`,class:'sb-chart',role:'img','aria-label':'Baseline and hypothetical counterfactual adoption over model days'});
+  if(a.length)svg.append(svgNode('path',{d:path(a),class:'sb-base'}));
+  if(b.length)svg.append(svgNode('path',{d:path(b),class:'sb-alt'}));
+  return el('div',{},svg,el('div',{class:'muted sb-legend'},el('span',{class:'sb-key base'}),'baseline (as observed, modelled) ',el('span',{class:'sb-key alt'}),'hypothetical: no stoves'));
+}
+function sbList(title,items){
+  if(!Array.isArray(items)||!items.length)return null;
+  return el('div',{class:'sb-list'},el('b',{text:title}),el('ul',{},items.map(item=>el('li',{text:sbText(item)}))));
+}
+function sandboxCard(body){
+  const b=body||{}, card=el('div',{class:'run-card sandbox-card'});
+  card.append(el('div',{class:'sandbox-banner',role:'note'},icon('alert'),el('div',{},el('b',{text:'HYPOTHETICAL SCENARIO, not an observed result'}),
+    el('span',{text:' '+(b.banner||'This shows what the illustrative model gives if the stoves were not there. It is not data from the field and not a forecast.')}))));
+  if(b.hypothetical!==true)card.append(callout('warn','alert','The engine did not mark this result as hypothetical; treat it as hypothetical anyway.'));
+  if(b.summary)card.append(el('p',{text:sbText(b.summary)}));
+  const base=sbFinal(b.baseline), alt=sbFinal(b.counterfactual);
+  const diff=typeof b.difference==='number'?b.difference:(typeof b.difference?.final_adoption==='number'?b.difference.final_adoption:(base!=null&&alt!=null?alt-base:null));
+  card.append(el('table',{class:'enc-table sb-table'},el('tbody',{},
+    el('tr',{},el('th',{scope:'row',text:(b.baseline?.label||'Baseline (modelled from the notes)')+' · final adoption'}),el('td',{text:fmt(base)})),
+    el('tr',{class:'sb-hypo'},el('th',{scope:'row',text:'HYPOTHETICAL · '+(b.counterfactual?.label||'no stoves')+' · final adoption'}),el('td',{text:fmt(alt)})),
+    el('tr',{},el('th',{scope:'row',text:'Difference (hypothetical − baseline)'}),el('td',{text:diff==null?'—':(diff>0?'+':'')+diff.toFixed(3)})))));
+  if(b.difference&&typeof b.difference==='object'){
+    const d=b.difference, band=typeof d.final_adoption_lower==='number'&&typeof d.final_adoption_upper==='number'?`Difference at the 10th / 90th percentile runs: ${d.final_adoption_lower.toFixed(3)} / ${d.final_adoption_upper.toFixed(3)}. `:'';
+    if(band||d.note)card.append(el('div',{class:'muted',text:band+(d.note||'')}));
+  }
+  const chart=sbChart(b.baseline,b.counterfactual);if(chart)card.append(chart);
+  for(const [title,items] of [['Prebunking ideas (drafts for review)',b.prebunking||b.prebunks],['Counter-narratives (drafts for review)',b.counter_narratives],['Assumptions',b.assumptions],['Limits',b.limits]]){const list=sbList(title,items);if(list)card.append(list);}
+  if(b.run_id)card.append(el('div',{class:'muted',text:'Sandbox run '+b.run_id+' · kept apart from the journey\'s observed results'}));
+  return card;
+}
+async function runSandbox(){
+  const id=state.journey?.journey_id;
+  if(!id){pushLocal({role:'ai',tone:'error',text:'The sandbox needs a journey in this chat. Start one first (Skills, then Start a journey) and run its model stages.'});return;}
+  pushLocal({role:'user',text:'Sandbox: what if no stoves?'});
+  const waiting={role:'ai',typing:true};pushLocal(waiting);
+  try{
+    const body=await api('/engine/sandbox/counterfactual',{method:'POST',headers:state.token?{'X-NDIM-Access-Token':state.token}:{},body:JSON.stringify({journey_id:id,scenario:'no_stoves',workspace_id:state.workspace||undefined})});
+    Object.assign(waiting,{typing:false,node:sandboxCard(body)});
+  }catch(err){Object.assign(waiting,{typing:false,tone:'error',text:'The sandbox could not run: '+err.message});}
+  renderMessages();scrollToEnd();
+}
 
 function updateTurn(run){
   const index=state.runs.findIndex(item=>item.run_id===run.run_id);
@@ -567,6 +699,7 @@ function journeyCard(){
   const latest=latestStage(j);
   if(latest)card.append(stageResult(j,latest,true));
   card.append(...nextPart(j));
+  card.append(el('div',{class:'actions'},el('button',{type:'button',class:'btn sandbox-btn',disabled:journeyLocked(),title:'Hypothetical only: shown apart from the observed results',onclick:runSandbox},icon('flask'),'Sandbox: what if no stoves?')));
   const earlier=j.stages.filter(row=>row.status==='done'&&(j.presentation.stages[row.id]?.explanation||j.presentation.stages[row.id]?.sentences.length)&&row.id!==latest);
   if(earlier.length)card.append(disclosure('more','journey:earlier',false,'Earlier stage results',...earlier.map(row=>stageResult(j,row.id,false))));
   return card;
@@ -940,6 +1073,7 @@ function skillItems(filter=''){
   const items=[];
   for(const skill of SKILLS)items.push({section:'Skills',label:skill.name,desc:skill.desc,slash:'/'+skill.id,active:!state.lesson&&state.skill===skill.id,pick:()=>{state.skill=skill.id;state.lesson=null;}});
   for(const lesson of state.lessons)items.push({section:'Guided labs',label:`Lab ${lesson.number} · ${lesson.title}`,desc:`${lesson.subtitle} · ${lesson.duration}`,slash:'/lab'+Number(lesson.number),active:state.lesson?.id===lesson.id,pick:()=>startLab(lesson)});
+  items.push({section:'Sandbox',label:'Sandbox: what if no stoves?',desc:state.journey?'A hypothetical counterfactual for this chat\'s journey, kept apart from observed results':'Needs a journey in this chat',slash:'/sandbox',pick:runSandbox});
   items.push({section:'Tools',label:'Guided tour',desc:'The whole journey with Back and Next, on sample or your own data',slash:'/tour',pick:startTour});
   items.push({section:'Tools',label:'Start a journey',desc:'Field notes to a policy draft, 13 stages, step by step',slash:'/journey',pick:()=>startJourney()});
   items.push({section:'Tools',label:'Workbench',desc:'Inspect, adjust and re-plan experiments',slash:'/workbench',pick:()=>openPanel('workbench')});
@@ -952,7 +1086,7 @@ function fillMenu(menu,items,{onPick,activeIndex=-1}={}){
   items.forEach((item,index)=>{
     if(item.section!==section){menu.append(el('div',{class:'section',text:item.section}));section=item.section;}
     menu.append(el('button',{type:'button',role:'menuitem',class:index===activeIndex?'active':'',onclick:()=>{item.pick();onPick?.();closeMenus();renderSkill();renderAttachments();$('prompt').focus();}},
-      icon(item.section==='Skills'?'spark':item.section==='Tools'?(item.slash==='/library'?'book':'flask'):'cap'),el('span',{},item.label,el('small',{text:item.desc})),item.active?icon('check','tick'):el('kbd',{text:item.slash})));
+      icon(item.section==='Skills'?'spark':item.section==='Sandbox'?'flask':item.section==='Tools'?(item.slash==='/library'?'book':'flask'):'cap'),el('span',{},item.label,el('small',{text:item.desc})),item.active?icon('check','tick'):el('kbd',{text:item.slash})));
   });
   if(!items.length)menu.append(el('div',{class:'section',text:'No matching skill'}));
 }
@@ -1129,6 +1263,7 @@ async function send(text){
   if(!state.personal?.key&&state.agent?.personal&&MODEL_WISH.test(text)&&MODEL_NAME.test(text))return aboutModels(text);
   // Labs keep their fixed question and check, so they plan directly even when the assistant is on.
   if(agentOn()&&!state.lesson)return sendAgent(text);
+  if(state.skill==='encoding'&&!state.lesson)return encodeDirect(text);
   if(ABOUT.test(text))return aboutNDIM(text);
   if(text.length<8){pushLocal({role:'user',text});pushLocal({role:'ai',text:'Could you ask that as a research question? For example: “What trust signals and barriers appear in these field notes?” or “What if the intervention were weaker?”'});return;}
   if(!state.evidence){
@@ -1265,6 +1400,7 @@ async function sendAgent(text,{hidden=false}={}){
           const entry=chips.get(event.id);
           if(entry){const done=toolChip(event.name,event.ok?'done':'err',event.ok?toolLabel(entry.call):(event.error||'Tool error'));entry.chip.replaceWith(done);entry.chip=done;}
           if(event.meta?.library)body.append(refs(event.meta.library));
+          if(event.meta?.encoding)body.append(encodingTable(event.meta.encoding));
           if(event.meta?.journey){try{await syncJourney(await api(threadURL(threadId)));}catch{}$('journey-card')?.remove();body.append(journeyCard());}
           if(event.meta?.run_id&&!event.meta.reference){
             try{const run=await api(runsURL(event.meta.run_id));if(!state.runs.some(item=>item.run_id===run.run_id))state.runs.push(run);body.append(runCard(run));}catch{}

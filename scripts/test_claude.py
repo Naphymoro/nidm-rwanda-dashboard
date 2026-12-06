@@ -130,7 +130,9 @@ class JourneyEncoderTests(unittest.TestCase):
         added = self.client.post(f'{base}/evidence', json={'records': [
             {'text': text, 'admin_unit': place, 'source_name': 'Field team', 'period': '2026-Q2', 'consent': consent}
             for text, place, consent in records]}).json()
-        review = self.client.post(f'{base}/review', json={'decisions': [{'record_id': r['record_id'], 'decision': 'accept'}
+        # A record flagged at the gate needs the researcher's reason to be accepted (journey.review).
+        review = self.client.post(f'{base}/review', json={'decisions': [{'record_id': r['record_id'], 'decision': 'accept',
+                                                                        'reason': 'Checked by the researcher for the test'}
                                                                        for r in added['records']], 'approval_statement': APPROVAL})
         self.assertEqual(review.status_code, 200, review.text)
         return base, response.json()

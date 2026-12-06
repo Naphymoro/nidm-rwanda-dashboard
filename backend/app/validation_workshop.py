@@ -334,10 +334,10 @@ def _machine_themes(themes, keyword=False):
 
 
 def _keyword_rumour(note, topic):
-    """The keyword reader's rumour flag: any of its rumour/misinformation words ("heard", "rumour", "say", ...) in the
-    English text it reads. It cannot tell a reported rumour from a denial."""
-    from .encoding import keyword_counts
-    return 'yes' if keyword_counts((note.get('translation_en') or note['text']).lower(), topic).get('misinformation', 0) > 0 else 'no'
+    """The keyword reader's rumour flag: 'yes' when it finds a rumour sentence in the English text it reads, whatever
+    the stance (reported, spreading, contested, endorsed or rejected) — the same thing a human coder marks as present."""
+    from .encoding import analyse_text
+    return 'no' if analyse_text(note.get('translation_en') or note['text'], topic).get('rumour_stance', 'none') == 'none' else 'yes'
 
 
 def _keyword_reading(encoded, note, topic):

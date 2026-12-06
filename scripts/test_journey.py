@@ -101,6 +101,8 @@ class JourneyTests(unittest.TestCase):
         rl = self.stage('rl')['output']
         self.assertEqual(rl['top_action'], rl['ranking'][0]['action'])
         self.assertEqual(rl, self.stage('rl')['output'], 'the ranking must be deterministic')
+        self.assertEqual(rl['ranking_set_by'], 'built-in constants')
+        self.assertIn('not by the evidence', rl['method'])
         regional = self.stage('regional')['output']
         self.assertEqual({row['region'] for row in regional['rows']}, {'Kicukiro / Niboye', 'Kicukiro / Gatenga'})
         graph = self.stage('graph')['output']
@@ -114,6 +116,9 @@ class JourneyTests(unittest.TestCase):
         final = self.stage('policy', approval_statement='Export the draft for our team review.')
         self.assertIn('not recommendations', final['output']['status'])
         self.assertEqual(final['output']['evidence_grade']['grade'], 'D')
+        self.assertEqual(final['output']['evidence_grade']['distinct_sites'], 2)
+        self.assertEqual(final['output']['evidence_grade']['readiness'], 'learning_only')
+        self.assertIn('distinct place', final['output']['evidence_grade']['warning'])
         self.assertTrue(all(row['status'] == 'done' for row in final['stages'] if not row['optional']))
         self.assertIsNone(final['next_stage'])
         full = self.client.get(f'{self.base}?full=true').json()
@@ -186,8 +191,24 @@ class JourneyTests(unittest.TestCase):
             self.stage(name)
         self.stage('digital', observed_adoption=0.2, trust_shift=0, barrier_shift=0, observed_series=[0.1, 0.14, 0.2],
                    approval_statement='These are our June field numbers.')
-        fit = self.stage('bayes')['output']['adoption_fit']
-        self.assertEqual(len(fit['trajectory']['mean']), 3)
+        bayes = self.stage('bayes')['output']
+        fit = bayes['adoption_fit']
+        # A real least-squares fit now (was a curve from the first and last points that missed the data).
+        self.assertEqual(fit['status'], 'fitted')
+        self.assertEqual(len(fit['trajectory']), 3)
+        self.assertLess(fit['rmse'], 0.02)
+        self.assertIn('equally spaced', ' '.join(fit['assumptions']))
+        digital = self.stage('digital', observed_adoption=0.2, trust_shift=0, barrier_shift=0, observed_series=[0.1, 0.9, 0.1],
+                             approval_statement='These are our June field numbers.')['output']
+        self.assertAlmostEqual(digital['trajectory'][0]['adoption'], 0.2, delta=1e-3)  # the twin starts at the observation
+        self.assertEqual(digital['time_unit'], 'model days (uncalibrated)')
+        body = self.stage('bayes')
+        bayes = body['output']
+        self.assertIsNone(bayes['adoption_fit'])
+        self.assertIn('not fitted', bayes['adoption_fit_note'])
+        card = str(body['presentation']['stages']['bayes'])
+        self.assertIn('not fitted', card)
+        self.assertNotIn('was fitted', card)  # the card never claims a fit it did not make
 
     def test_blocked_record_cannot_be_accepted(self):
         body = self.client.post(f'{self.base}/evidence', json={'records': [
@@ -274,7 +295,7 @@ class JourneyTests(unittest.TestCase):
         for stage, view in shown.items():
             self.assertTrue(view['limits'], stage)
         final = body['output']['curves']['compartmental']['before'][-1]['adoption']
-        self.assertEqual(shown['compartmental']['sentences'][0], f'In the illustrative compartmental model, adoption is {round(final, 4)} at day 179.')
+        self.assertEqual(shown['compartmental']['sentences'][0], f'In the illustrative compartmental model, adoption is {round(final, 4)} at model day 179 (uncalibrated).')
         if final >= 0.9:
             self.assertIn('the model has saturated', shown['compartmental']['sentences'][1])
         curves = shown['inoculation']['sentences'][0]

@@ -94,6 +94,8 @@ app.include_router(agent_router)
 app.include_router(transcription_router)
 from .validation_workshop import router as validation_workshop_router  # guests validate the readers (GET /validate)
 app.include_router(validation_workshop_router)
+from .sandbox import router as sandbox_router  # counterfactual sandbox (POST /engine/sandbox/counterfactual)
+app.include_router(sandbox_router)
 
 
 @app.middleware("http")
