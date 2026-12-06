@@ -94,8 +94,16 @@ async function errorText(response){
 }
 async function api(url,options={}){
   const response=await fetch(apiBase+url,{...options,headers:headers(options.headers)});
-  if(!response.ok)throw Error(await errorText(response));
+  if(!response.ok){const err=Error(await errorText(response));err.status=response.status;throw err;}
   return response.status===204?null:response.json();
+}
+// Downloads from a locked engine need the access key too, so they go through fetch instead of a plain link.
+async function downloadAuthed(url,fallbackName){
+  const response=await fetch(apiBase+url,{headers:headers()});
+  if(!response.ok)throw Error(await errorText(response));
+  const name=(response.headers.get('content-disposition')||'').match(/filename="?([^";]+)"?/)?.[1]||fallbackName;
+  const a=el('a',{href:URL.createObjectURL(await response.blob()),download:name});document.body.append(a);a.click();a.remove();
+  setTimeout(()=>URL.revokeObjectURL(a.href),4000);
 }
 const runsURL = (id) => `/engine/workspaces/${encodeURIComponent(state.workspace)}/runs${id?'/'+encodeURIComponent(id):''}`;
 const threadURL = (id) => `/agent/workspaces/${encodeURIComponent(state.workspace)}/threads${id?'/'+encodeURIComponent(id):''}`;
@@ -582,8 +590,8 @@ function completedReply(run,lesson,prose){
   if(lesson)parts.push(quiz(run,lesson));
   const reviewing=state.reviewing.has(run.run_id);
   parts.push(el('div',{class:'actions'},
-    el('a',{class:'btn',href:apiBase+runsURL(run.run_id)+'/artifacts/brief',download:''},icon('down'),'Brief'),
-    el('a',{class:'btn',href:apiBase+runsURL(run.run_id)+'/artifacts/json',download:''},icon('down'),'Audit JSON'),
+    el('button',{type:'button',class:'btn',onclick:()=>downloadAuthed(runsURL(run.run_id)+'/artifacts/brief',`ndim-brief-${run.run_id}.md`).catch(err=>alert(err.message))},icon('down'),'Brief'),
+    el('button',{type:'button',class:'btn',onclick:()=>downloadAuthed(runsURL(run.run_id)+'/artifacts/json',`ndim-audit-${run.run_id}.json`).catch(err=>alert(err.message))},icon('down'),'Audit JSON'),
     el('button',{type:'button',class:'btn',onclick:()=>{reviewing?state.reviewing.delete(run.run_id):state.reviewing.add(run.run_id);updateTurn(run);}},icon(run.review?'check':'pencil'),run.review?'Reviewed':'Add review note'),
     workbenchButton(run)));
   if(reviewing)parts.push(reviewForm(run));
@@ -1934,6 +1942,30 @@ function suggestions(){
   box.append(el('button',{type:'button',onclick:()=>startJourney()},icon('flask'),'Start a journey'));
   if(state.lessons[0])box.append(el('button',{type:'button',onclick:()=>startLab(state.lessons[0])},icon('cap'),'Start a guided lab'));
 }
+// A locked engine (NDIM_ACCESS_TOKEN on the server): ask for the key on the start screen, check it, then reload.
+function showUnlock(wrong){
+  document.body.dataset.locked='1';
+  $('greeting').textContent='Welcome to NDIM';
+  $('welcome').querySelector('p').textContent='This research engine is private.';
+  const box=$('connect');box.hidden=false;
+  const input=el('input',{type:'password',id:'unlock-key',placeholder:'Paste your access key','aria-label':'Access key',autocomplete:'current-password',required:''});
+  const note=el('p',{class:'err',role:'alert',text:wrong?'That access key did not work. Check it and try again.':''});
+  const button=el('button',{type:'submit',class:'btn primary'},icon('lock'),'Unlock');
+  box.replaceChildren(el('form',{class:'unlock-card',onsubmit:async event=>{
+    event.preventDefault();const key=input.value.trim();if(!key){input.focus();return;}
+    button.disabled=true;note.textContent='';
+    try{const r=await fetch(apiBase+'/workspaces',{headers:{'X-NDIM-Access-Token':key}});
+      if(r.status===401){note.textContent='That access key did not work. Check it and try again.';button.disabled=false;input.select();return;}
+      try{localStorage.setItem('ndim-agent-token',key);}catch{}
+      location.reload();
+    }catch{note.textContent='Could not reach the engine. Check your connection and try again.';button.disabled=false;}
+  }},
+    el('span',{class:'unlock-icon','aria-hidden':'true'},icon('key')),
+    el('h3',{text:'Enter your access key'}),
+    el('p',{class:'unlock-lead',text:'Ask the person who runs this NDIM for the key. You only need to enter it once on this device.'}),
+    el('div',{class:'row'},input,button),note));
+  setTimeout(()=>input.focus(),50);
+}
 function showConnect(message){
   const box=$('connect');box.hidden=false;
   const input=el('input',{type:'url',value:apiBase||'http://127.0.0.1:8010','aria-label':'NDIM engine address'});
@@ -2001,6 +2033,7 @@ async function init(){
   let closed=false;try{closed=localStorage.getItem('ndim-sidebar')==='closed';}catch{}
   setSidebar(!matchMedia('(max-width:820px)').matches&&!closed);
   writeSettings();render();
+  if(state.token){$('access-key').hidden=false;$('access-key').onclick=()=>{if(confirm('Forget the access key on this device? You will need to enter it again.')){try{localStorage.removeItem('ndim-agent-token');}catch{}location.reload();}};}
   if(config.static&&!apiBase){$('engine-status').textContent='Engine not connected';document.body.dataset.engine='offline';showConnect();return;}
   try{
     const [workspaces,capabilities,lessons]=await Promise.all([api('/workspaces'),api('/engine/capabilities'),api('/engine/lessons'),loadAgent()]);
@@ -2023,6 +2056,7 @@ async function init(){
     if(panel==='workbench'||panel==='library')openPanel(panel);
     setURL();
   }catch(err){
+    if(err.status===401){$('engine-status').textContent='Locked · access key needed';document.body.dataset.engine='offline';showUnlock(Boolean(state.token));return;}
     $('engine-status').textContent='Engine unavailable';document.body.dataset.engine='error';
     const message=config.static&&err instanceof TypeError?`Could not reach the NDIM engine at ${apiBase}. Check that it is running and that it allows requests from this site.`:err.message;
     if(config.static)showConnect(message);else pushLocal({role:'ai',tone:'error',text:message});
