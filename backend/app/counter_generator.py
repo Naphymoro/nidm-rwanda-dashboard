@@ -102,6 +102,7 @@ FEAR = re.compile(r'\b(?:you(?:r (?:children|family|kids))? (?:will|could|might)
 SHAME = re.compile(r'\b(?:backward|primitive|ignorant|uneducated|stupid|lazy|dirty people|shame on)\b', re.I)
 TOPIC_WORDS = {'gas', 'lpg', 'charcoal', 'coal', 'stove', 'stoves', 'cooking', 'cook', 'food', 'electric', 'electricity',
                'fuel', 'and', 'the', 'are', 'is', 'too', 'our', 'way', 'here', 'for', 'they', 'it', 'with', 'used', 'when'}
+ANCHOR_WORDS = ('gas', 'lpg', 'charcoal', 'coal', 'electric', 'firewood', 'wood')
 
 
 class Quote(BaseModel):
@@ -344,7 +345,12 @@ def check(candidate, targets, records, cluster_ids, template=False):
     if target:
         terms = myth_terms(target['narrative'])
         opener = first_sentence(story).lower()
-        if terms and any(re.search(r'\b' + re.escape(t), opener) for t in terms):
+        # One shared word ("easier", "taste") is not the myth; a myth word with a second one, or with the fuel the
+        # myth is about ("gas explodes"), is.
+        hits = sum(bool(re.search(r'\b' + re.escape(t), opener)) for t in terms)
+        fuels = [w for w in ANCHOR_WORDS if re.search(r'\b' + w + r'\b', target['narrative'].lower())]
+        anchored = any(re.search(r'\b' + w, opener) for w in fuels)
+        if hits and hits + anchored >= 2:
             problems.append('opens with the myth: lead with what is true')
     kept_quotes = []
     for quote in c.get('built_on') or []:
@@ -526,7 +532,10 @@ def narrative_sandbox(req: NarrativeSandboxRequest):
     ranked = sorted(checked, key=lambda c: -c['all_sites']['central']['gain'])
     top = ranked[0] if ranked else None
     for c in ranked:
-        c['distinguishable_from_top'] = bool(top) and (c is top or c['all_sites']['high']['gain'] < top['all_sites']['low']['gain'])
+        # Behind the top one even at its own best assumption against the top one's worst; otherwise the two are a tie
+        # within the assumed ranges.
+        c['rank'] = ranked.index(c) + 1
+        c['clearly_behind_top'] = c is not top and c['all_sites']['high']['gain'] < top['all_sites']['low']['gain']
     campaign = None
     if len({c['target_id'] for c in checked}) > 1 or len(checked) > 1:
         chosen, levers = combined(checked)

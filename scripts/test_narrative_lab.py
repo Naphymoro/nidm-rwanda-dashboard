@@ -210,6 +210,16 @@ class NarrativeLabTests(unittest.TestCase):
         self.assertEqual(tested['by_site']['South / Two']['relevance'], 0.0)
         self.assertGreater(tested['by_site']['North / One']['gain'], tested['by_site']['South / Two']['gain'])
         self.assertEqual(result['labels']['levers'], 'assumed')
+        self.assertEqual(tested['rank'], 1)
+        self.assertFalse(tested['clearly_behind_top'])
+
+    def test_myth_first_needs_more_than_one_shared_word(self):
+        target = {'gas-explodes-and-burns-houses': {'narrative': 'Gas explodes and burns houses'}}
+        def problems(story):
+            return counter_generator.check(supplied(story=story, built_on=[]), target, {}, set(), template=True)[1]
+        self.assertTrue(any('opens with the myth' in p for p in problems('Gas explodes, they say. Families cook safely.')))
+        self.assertFalse(any('opens with the myth' in p for p in problems(
+            'Neighbours who learned the checks cook every day; some houses still burn charcoal. Ask them how.')))
 
     def test_levers_outside_the_strategy_are_dropped_or_clipped(self):
         candidate = supplied(built_on=[{'record_id': self.fear_id, 'quote': 'if used correctly, it will do nothing'}],
