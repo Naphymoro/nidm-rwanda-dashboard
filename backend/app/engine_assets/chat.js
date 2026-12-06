@@ -865,18 +865,23 @@ function recReview(r){
 function decisionsForm(j){
   const d=state.journeyDraft.decisions||(state.journeyDraft.decisions={});
   const rows=j.records.map(record=>{
-    const g=record.gate, flags=[...g.blockers,...g.warnings,...g.pii_flags,...g.quality_flags];
+    const g=record.gate, flags=[...g.blockers,...g.warnings,...(g.pii_flags||[]),...(g.quality_flags||[])];
+    const flagged=!!((g.pii_flags||[]).length||(g.sensitive_flags||[]).length||(g.injection_flags||[]).length);
     const blocked=g.gate==='blocked', value=record.review?.decision||d[record.record_id]||'';
     const choice=(v,label)=>el('label',{class:'jc-choice'},el('input',{type:'radio',name:'decide-'+record.record_id,value:v,disabled:(blocked&&v==='accept')||!!record.review,checked:value===v,onchange:()=>{d[record.record_id]=v;}}),el('span',{text:label}));
     return el('div',{class:'jc-record'},el('div',{},el('b',{text:record.admin_unit}),el('small',{class:'muted',text:` · ${record.source_name} · ${record.period} · ${human(record.consent)}`})),
       el('p',{text:record.excerpt+(record.excerpt.length>=160?'…':'')}),
       record.translation_excerpt?el('p',{class:'muted',text:`English translation (checked by ${record.translation_checked_by}): ${record.translation_excerpt}${record.translation_excerpt.length>=160?'…':''}`}):null,
       el('div',{class:'small',text:`${GATE_LABEL[g.gate]||g.gate}${flags.length?': '+flags.join('; '):''}`}),
-      el('div',{class:'jc-row'},choice('accept','Accept'),choice('reject','Reject')));
+      el('div',{class:'jc-row'},choice('accept','Accept'),choice('reject','Reject')),
+      flagged&&!record.review?field('Reason for accepting despite the flags (required to accept, at least 8 characters)',
+        el('input',{type:'text',value:d['reason:'+record.record_id]||'',placeholder:'e.g. name removed from the transcript; consent form covers it',oninput:e=>{d['reason:'+record.record_id]=e.target.value;}})):null);
   });
   return el('div',{class:'review-form'},el('b',{text:'Accept or reject each record'}),el('p',{class:'muted',text:'Only accepted records reach any model. Decisions are frozen once encoding runs.'}),...rows,
     el('div',{class:'actions'},el('button',{type:'button',class:'btn primary',disabled:journeyLocked(),onclick:()=>{
-      const decisions=j.records.filter(r=>!r.review&&d[r.record_id]).map(r=>({record_id:r.record_id,decision:d[r.record_id]}));
+      const decisions=j.records.filter(r=>!r.review&&d[r.record_id]).map(r=>({record_id:r.record_id,decision:d[r.record_id],...((d['reason:'+r.record_id]||'').trim()?{reason:d['reason:'+r.record_id].trim()}:{})}));
+      const missing=j.records.filter(r=>!r.review&&d[r.record_id]==='accept'&&((r.gate.pii_flags||[]).length||(r.gate.sensitive_flags||[]).length||(r.gate.injection_flags||[]).length)&&(d['reason:'+r.record_id]||'').trim().length<8);
+      if(missing.length){state.journeyError=`Give a reason (at least 8 characters) for accepting the flagged record(s) from ${missing.map(r=>r.admin_unit).join(', ')}, or reject them.`;rerenderJourney();return;}
       if(!decisions.length){state.journeyError='Choose Accept or Reject for at least one record.';rerenderJourney();return;}
       journeyAction(()=>post('/review',decisions),null);
     }},icon('check'),'Save decisions')));
