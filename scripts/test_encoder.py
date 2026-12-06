@@ -226,6 +226,11 @@ class SentimentTests(unittest.TestCase):
 
 
 class InterviewTests(unittest.TestCase):
+    def test_prompt_inviting_an_answer_is_a_question(self):
+        from app.encoding import is_interviewer_question
+        self.assertTrue(is_interviewer_question("Okay, you're going to tell us how much it cost you"))
+        self.assertFalse(is_interviewer_question("Okay, it cost me a lot of money"))
+
     def test_interviewer_questions_are_not_the_participants_words(self):
         from app.encoding import analyse_text
         answer = 'We cook with charcoal at home. The price of gas is high.'
