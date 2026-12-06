@@ -195,6 +195,7 @@ class JourneyEncoderTests(unittest.TestCase):
     def test_inoculation_drafts_from_claude_read_cleanly(self):
         base, _ = self.journey('claude')
         answer = reading(trusted_messenger='local health worker', misinformation_risk=0.9,
+                         weak_dose_claim='Some gas cylinders may explode if kept in a hot kitchen.',
                          counter_narrative='taste it yourself at the next demonstration; for human review, never posted.')
         with patch.dict(os.environ, {'ANTHROPIC_API_KEY': 'sk-test'}), \
                 patch.object(claude_encoder, '_client', return_value=ScriptedClient(lambda kwargs: answer)):
@@ -209,6 +210,8 @@ class JourneyEncoderTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         drafts = {d['type']: d['text'] for d in response.json()['output']['drafts']}
         self.assertIn('Local health worker can show', drafts['pre-bunk'])
+        # The pre-bunk opens by reporting the myth, never by asserting it.
+        self.assertTrue(drafts['pre-bunk'].startswith('Some people say that some gas cylinders may explode'), drafts['pre-bunk'])
         self.assertTrue(drafts['counter-feed'].startswith('Taste it yourself at the next demonstration.'))
         self.assertNotIn('human review', ' '.join(drafts.values()))
 
@@ -294,10 +297,54 @@ class ClaudeReadingFixTests(unittest.TestCase):
         _, diagnosis, _ = claude_encoder.to_engine(reading(counter_narrative='', booster_needed=True), record, NOTE_A, None)
         self.assertTrue(diagnosis.counter_narrative)
         self.assertTrue(diagnosis.booster_strategy)
-        self.assertIn('counter_narrative', diagnosis.evidence_spans['rule_based_drafts'])
-        self.assertIn('rule-based draft', diagnosis.model_notes)
+        self.assertIn('Rule-based draft text used for: counter_narrative.', diagnosis.model_notes)
+        self.assertEqual(claude_encoder.rule_based_fields(diagnosis.model_dump()), {'counter_narrative', 'booster_strategy'})
         _, quiet, _ = claude_encoder.to_engine(reading(counter_narrative='', booster_needed=False), record, NOTE_A, None)
-        self.assertEqual((quiet.counter_narrative, quiet.evidence_spans['rule_based_drafts']), ('', None))
+        self.assertEqual(quiet.counter_narrative, '')
+        self.assertNotIn('Rule-based draft', quiet.model_notes)
+
+    def test_booster_strategy_is_always_rule_based_and_evidence_spans_hold_only_quotes(self):
+        record = note(NOTE_A)
+        encoded, diagnosis, _ = claude_encoder.to_engine(reading(booster_needed=True), record, NOTE_A, None)
+        rule = diagnose_inoculation_rule_based(record, encoded)
+        self.assertEqual(diagnosis.booster_strategy, rule.booster_strategy)
+        # Claude wrote every draft it was asked for: no note blames it for the booster strategy it was never asked for.
+        self.assertNotIn('booster_strategy', diagnosis.model_notes)
+        self.assertNotIn('left', diagnosis.evidence_spans['uncertainty'] or '')
+        self.assertEqual(set(diagnosis.evidence_spans), {'threat', 'messenger', 'trust', 'barrier', 'uncertainty'})
+        self.assertEqual(claude_encoder.rule_based_fields(diagnosis.model_dump()), {'booster_strategy'})
+        # Journeys stored before the fix kept the list in evidence_spans; it is still honoured.
+        self.assertIn('counter_narrative', claude_encoder.rule_based_fields({'evidence_spans': {'rule_based_drafts': 'counter_narrative'}}))
+
+    def test_weak_dose_claim_is_reported_not_asserted(self):
+        attributed = claude_encoder.attributed_claim
+        self.assertEqual(attributed('Some gas cylinders may explode if kept in a hot kitchen.'),
+                         'Some people say that some gas cylinders may explode if kept in a hot kitchen.')
+        self.assertEqual(attributed('A video shows a girl fainting after an injection, so injections are dangerous.'),
+                         'Some people say that a video shows a girl fainting after an injection, so injections are dangerous.')
+        for kept in ('Some say the smoke changes the taste of food.', 'A claim going around is that LPG is unsafe.',
+                     'Neighbours heard a rumour that the stove explodes.', 'some PEOPLE believe gas is poison.',
+                     'It is said that vaccines cause infertility.', 'Bavuga ko gaz iturika.', ''):
+            self.assertEqual(attributed(kept), kept)
+        # Proper nouns and acronyms keep their capitals; Kinyarwanda without an attribution word is prefixed as is.
+        self.assertEqual(attributed('LPG tanks explode.'), 'Some people say that LPG tanks explode.')
+        self.assertEqual(attributed('Kigali vendors sell fake stoves.'), 'Some people say that Kigali vendors sell fake stoves.')
+        self.assertEqual(attributed('Gaz iturika mu gikoni.'), 'Some people say that Gaz iturika mu gikoni.')
+        # to_engine applies it, and the schema and system prompt ask for the reported form.
+        _, diagnosis, _ = claude_encoder.to_engine(reading(weak_dose_claim='Some gas cylinders may explode in a hot kitchen.'),
+                                                   note(NOTE_A), NOTE_A, None)
+        self.assertTrue(diagnosis.weak_dose_claim.startswith('Some people say that some gas cylinders'))
+        self.assertIn('Some people say that', claude_encoder.Reading.model_json_schema()['properties']['weak_dose_claim']['description'])
+        self.assertIn('never write it as a statement of fact', claude_encoder.SYSTEM)
+
+    def test_evidence_quotes_join_without_doubled_punctuation(self):
+        text = 'The nurse is respected by everyone. The price is too high.'
+        encoded, _, _ = claude_encoder.to_engine(reading(trust_quote='respected by everyone.', barrier_quote='The price is too high.'),
+                                                 note(text), text, None)
+        self.assertIn('Trust evidence: "respected by everyone"; barrier evidence: "The price is too high".', encoded.model_notes)
+        self.assertNotIn('.;', encoded.model_notes)
+        encoded, _, _ = claude_encoder.to_engine(reading(trust_quote='', barrier_quote=''), note(text), text, None)
+        self.assertIn('Trust evidence: none; barrier evidence: none.', encoded.model_notes)
 
     def test_unexpected_errors_and_stop_reasons_become_per_record_fallbacks(self):
         def boom(kwargs):

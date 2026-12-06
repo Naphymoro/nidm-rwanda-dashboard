@@ -568,9 +568,11 @@ def run_stage(journey, stage, req):
         # Claude's drafts lose meta wording ('for human review') and start with a capital; the fixed rule texts are used as written.
         def draft(name):
             text = (top or {}).get(name) or ''
-            rule_based = ((top or {}).get('evidence_spans') or {}).get('rule_based_drafts') or ''
+            rule_based = claude_encoder.rule_based_fields(top)
             return clean_draft(text) if (top or {}).get('diagnosis_mode') == 'claude' and name not in rule_based else text
-        weak = draft('weak_dose_claim') or 'Some messages may claim the change is only for wealthier families or cannot be sustained.'
+        # The pre-bunk opens with the weak dose: it must report the claim ('Some people say that ...'), never assert it.
+        weak = capitalised(claude_encoder.attributed_claim(draft('weak_dose_claim'))) or \
+            'Some messages may claim the change is only for wealthier families or cannot be sustained.'
         refute = draft('refutational_preemption') or 'Before accepting that claim, compare it with local households already using it, verified costs and available support.'
         counter = draft('counter_narrative') or 'Do not decide from a rumour alone: visit a local demonstration and ask about costs and support.'
         booster = draft('booster_strategy') or 'Repeat the correction through trusted local messengers after the first demonstration.'

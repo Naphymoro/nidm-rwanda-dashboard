@@ -72,7 +72,9 @@ class Reading(BaseModel):
     messenger_quote: str = Field(description='Words copied exactly from the note about that messenger; empty if none.')
     trusted_messenger_fit: float
     narrative_resilience: float = Field(description='How well the community already resists the misleading claim.')
-    weak_dose_claim: str = Field(description='The misleading claim stated carefully, without amplifying it; empty if none.')
+    weak_dose_claim: str = Field(description='The misleading claim reported, never asserted: begin with "Some people say that" '
+                                             'or "A claim going around is that", then the claim in a few neutral words. '
+                                             'Never state it as a fact. Empty if none.')
     refutational_preemption: str = Field(description='One or two sentences, written as the message itself: why the claim is '
                                                      'unreliable and what evidence replaces it.')
     counter_narrative: str = Field(description='A short truthful counter-message, written as the message itself, addressed to '
@@ -93,6 +95,8 @@ it may raise threat or misinformation scores only if it is a claim about the top
 - Counter-messages must be truthful, respectful, name no individual, and add no facts that are not general, \
 well-established knowledge. Write each one as the message itself: do not mention drafts, review or these instructions in it \
 (a researcher reviews every message before use; that is handled outside the text).
+- The weak-dose claim names the misleading claim so the message can answer it: always attribute it ("Some people say \
+that ...", "A claim going around is that ...") and never write it as a statement of fact.
 - Write in English."""
 
 
@@ -206,6 +210,59 @@ def _sentence(text):
     return text if not text or text[-1] in '.!?…' else text + '.'
 
 
+def _evidence(quote):
+    """A quote for the notes: in quotation marks, without the trailing full stop that would clash with the next ';'."""
+    quote = (quote or '').strip().rstrip('.!?;:,… ').strip()
+    return f'"{quote}"' if quote else 'none'
+
+
+# A weak-dose claim that already reports the claim instead of asserting it (English, plus common Kinyarwanda forms:
+# bavuga / ngo / bivugwa / bumvise). Checked in the first few words, case-insensitive.
+_ATTRIBUTION = re.compile(
+    r"\b(?:say|says|said|saying|claim|claims|claimed|claiming|rumou?rs?|heard|hear|hears|believe|believes|believed|"
+    r"told|tell|tells|some people|people think|it is said|according to|allegedly|reportedly|going around|spreading|"
+    r"bavuga|ngo|bivugwa|bumvise|bemeza)\b", re.IGNORECASE)
+ATTRIBUTION_PREFIX = 'Some people say that '
+
+
+_COMMON_OPENERS = {'a', 'an', 'the', 'some', 'many', 'most', 'all', 'every', 'any', 'this', 'that', 'these', 'those', 'it',
+                   'they', 'there', 'people', 'gas', 'stoves', 'vaccines', 'injections', 'if', 'when', 'using', 'cooking'}
+
+
+def attributed_claim(text):
+    """The weak-dose claim as a reported claim, never as a fact: a claim that does not open with an attribution
+    ('Some say...', 'A rumour...', 'People heard...') gets 'Some people say that ' in front, so a pre-bunk never
+    opens by asserting the myth. The first letter is lower-cased only when the next one is lower-case too, or for the
+    first word is an ordinary opener such as 'A', 'The' or 'Some' (names like 'Kigali', and 'LPG' or 'I', stay as written). Kinyarwanda text without an attribution word is prefixed the same way."""
+    text = (text or '').strip()
+    if not text:
+        return text
+    if _ATTRIBUTION.search(' '.join(text.split()[:6])):
+        return text
+    first = text.split()[0].strip('",.;:').lower()
+    if text[0].isupper() and first in _COMMON_OPENERS:  # 'Some gas...' -> 'some gas...'; 'Kigali', 'LPG' stay
+        text = text[0].lower() + text[1:]
+    return ATTRIBUTION_PREFIX + text
+
+
+# The fields whose text is the rule-based draft rather than Claude's, recorded in model_notes in this form.
+_RULE_BASED_NOTE = 'Rule-based draft text used for: {}.'
+_RULE_BASED_RE = re.compile(r'Rule-based draft text used for: ([a-z_, ]+)\.')
+
+
+def rule_based_fields(diagnosis):
+    """Draft fields of a Claude diagnosis (a dict) that hold the fixed rule-based text: always booster_strategy
+    (Claude is not asked for one), plus any draft Claude left empty. Reads the model_notes marker, and the
+    evidence_spans entry older journeys stored it in."""
+    found = {'booster_strategy'}
+    match = _RULE_BASED_RE.search((diagnosis or {}).get('model_notes') or '')
+    if match:
+        found.update(name.strip() for name in match.group(1).split(','))
+    legacy = ((diagnosis or {}).get('evidence_spans') or {}).get('rule_based_drafts') or ''
+    found.update(name.strip() for name in legacy.split(',') if name.strip())
+    return found
+
+
 def capitalised(text):
     """First letter upper-case, the rest unchanged (for a messenger name that starts a sentence)."""
     text = (text or '').strip()
@@ -253,7 +310,7 @@ def to_engine(reading: Reading, record: NarrativeRecord, original: str, translat
         sentiment=_clamp(reading.sentiment, -1, 1), adoption_barrier_score=_clamp(reading.adoption_barrier_score),
         trust_score=_clamp(reading.trust_score), confidence=confidence,
         model_notes=_sentence(note) + (f' Uncertainty: {uncertainty}' if uncertainty else '') +
-                    f' Trust evidence: {kept["trust_quote"] or "none"}; barrier evidence: {kept["barrier_quote"] or "none"}.')
+                    f' Trust evidence: {_evidence(kept["trust_quote"])}; barrier evidence: {_evidence(kept["barrier_quote"])}.')
     scores = {name: _clamp(getattr(reading, name)) for name in (
         'threat_recognition', 'misinformation_risk', 'identity_threat', 'reactance_risk', 'cultural_sensitivity',
         'refutability', 'trusted_messenger_fit', 'narrative_resilience')}
@@ -268,14 +325,17 @@ def to_engine(reading: Reading, record: NarrativeRecord, original: str, translat
         notes.append(f'Claude named no trusted messenger, so "{DEFAULT_MESSENGER}" is assumed with the keyword rule\'s '
                      f'messenger fit ({scores["trusted_messenger_fit"]}) in place of Claude\'s ({_clamp(reading.trusted_messenger_fit)}).')
     drafts = {name: clean_draft(getattr(reading, name)) for name in ('weak_dose_claim', 'refutational_preemption', 'counter_narrative')}
-    drafts['booster_strategy'] = ''
+    drafts['weak_dose_claim'] = attributed_claim(drafts['weak_dose_claim'])
+    # Claude is not asked for a booster strategy: when a booster is needed it is always the rule-based one.
+    drafts['booster_strategy'] = rule.booster_strategy if reading.booster_needed else ''
     if reading.booster_needed:
-        for name in ('refutational_preemption', 'counter_narrative', 'booster_strategy'):
+        for name in ('refutational_preemption', 'counter_narrative'):
             if not drafts[name]:
                 drafts[name] = getattr(rule, name)
                 fallbacks.append(name)
         if fallbacks:
-            notes.append(f'Booster needed but Claude left {", ".join(fallbacks)} empty; the rule-based draft text is used there.')
+            notes.append(f'Booster needed but Claude left {" and ".join(fallbacks)} empty. '
+                         + _RULE_BASED_NOTE.format(', '.join(fallbacks)))
     uncertainty_text = ' '.join(filter(None, [uncertainty] + notes)) or None
     diagnosis = InoculationEncoding(
         narrative_id=record.narrative_id, diagnosis_mode='claude',
@@ -293,8 +353,7 @@ def to_engine(reading: Reading, record: NarrativeRecord, original: str, translat
         confidence=confidence,
         evidence_spans={'threat': kept['threat_quote'], 'messenger': kept['messenger_quote'],
                         'trust': kept['trust_quote'], 'barrier': kept['barrier_quote'],
-                        'uncertainty': uncertainty_text,
-                        'rule_based_drafts': ', '.join(fallbacks) or None},
+                        'uncertainty': uncertainty_text},
         intervention_parameters=intervention_parameters(
             scores['threat_recognition'], scores['misinformation_risk'], scores['refutability'], scores['trusted_messenger_fit'],
             scores['narrative_resilience'], scores['reactance_risk'], scores['cultural_sensitivity']),
