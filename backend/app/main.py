@@ -97,6 +97,10 @@ from .validation_workshop import router as validation_workshop_router  # guests 
 app.include_router(validation_workshop_router)
 from .sandbox import router as sandbox_router  # counterfactual sandbox (POST /engine/sandbox/counterfactual)
 app.include_router(sandbox_router)
+from .narrative_lab import router as narrative_lab_router  # narrative coding, clusters of people, graphs
+app.include_router(narrative_lab_router)
+from .counter_generator import router as counter_generator_router  # POST /engine/sandbox/narratives
+app.include_router(counter_generator_router)
 from .journey_workflow import router as journey_workflow_router  # human coding, recipes, repeat runs
 app.include_router(journey_workflow_router)
 

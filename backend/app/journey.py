@@ -936,6 +936,8 @@ def delete_journey(workspace: str, journey_id: str, reason: str | None = None):
     mirror drops it at its next sync (durable_mirror.changes lists deleted keys). Logged without content."""
     journey = load(workspace, journey_id)
     path(workspace, journey_id).unlink(missing_ok=True)
+    # The narrative coding beside it (narrative_lab) quotes the records' words: it goes with the journey.
+    path(workspace, journey_id).with_suffix('.narratives.json').unlink(missing_ok=True)
     audit_deletion(workspace, {'type': 'journey_deleted', 'journey_id': journey_id, 'records': len(journey['records']),
                                'content_sha256': [record['content_sha256'] for record in journey['records']],
                                'reason': (reason or '')[:400] or None})

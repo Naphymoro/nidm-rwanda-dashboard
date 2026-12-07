@@ -234,6 +234,7 @@ INTERVIEWER_QUESTION = re.compile(r"\b(?:you|your|yours|yourself)\b")
 
 # Machine transcripts often lose the question mark: an interviewer's prompt is also known by how it opens.
 INTERVIEWER_OPENER = re.compile(r"^\W*(?:so,? |and |now,? |ok(?:ay)?,? )?(?:(?:please |can you |could you )?tell (?:me|us)"
+                                r"|you(?:'re| are)? (?:going to |gonna |will )?tell (?:me|us)"
                                 r"|do you|did you|have you|are you|were you|would you|could you|can you"
                                 r"|what do you|what did you|how do you|how did you|who (?:taught|told) you)\b")
 
