@@ -248,7 +248,8 @@ def edit_record(workspace: str, journey_id: str, record_id: str, item: J.Evidenc
     journey = J.load(workspace, journey_id)
     if 'encoding' in journey['stages']:
         raise HTTPException(409, 'Notes are frozen once encoding has run: make an editable copy instead.')
-    if not J.hosted_real_data_allowed() and item.consent != 'synthetic':
+    from .private_rooms import is_room
+    if not J.hosted_real_data_allowed() and not is_room(workspace) and item.consent != 'synthetic':
         raise HTTPException(422, 'This hosted engine accepts synthetic records only.')
     record = next((r for r in journey['records'] if r['record_id'] == record_id), None)
     if not record:

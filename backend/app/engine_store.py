@@ -15,6 +15,8 @@ def now():
 
 
 def folder(workspace):
+    from .private_rooms import require  # private validation rooms: named members only
+    require(workspace)
     return run_folder(workspace).parent / 'engine-runs'
 
 

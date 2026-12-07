@@ -48,6 +48,7 @@ from .transcription import router as transcription_router
 from .engine_ui import engine_html, ASSETS
 from . import durable_mirror
 from . import identity
+from . import private_rooms
 from .sentiment import status as sentiment_status
 
 if os.getenv("NDIM_DESKTOP") == "1" or os.getenv("NDIM_DATA_DIR"):
@@ -103,6 +104,7 @@ from .counter_generator import router as counter_generator_router  # POST /engin
 app.include_router(counter_generator_router)
 from .journey_workflow import router as journey_workflow_router  # human coding, recipes, repeat runs
 app.include_router(journey_workflow_router)
+app.include_router(private_rooms.router)  # private validation rooms
 
 
 @app.middleware("http")
@@ -111,6 +113,9 @@ async def signed_in_user(request, call_next):
     email = identity.verify(request.headers.get("cf-access-jwt-assertion")) if identity.configured() else None
     reset = identity.current_email.set(email)
     try:
+        refusal = private_rooms.refusal_for_path(request.url.path)
+        if refusal:
+            return JSONResponse({"detail": refusal[1]}, status_code=refusal[0])
         return await call_next(request)
     finally:
         identity.current_email.reset(reset)
@@ -292,7 +297,7 @@ def repository_google_status():
 
 @app.get("/workspaces")
 def workspaces_list():
-    return {"workspaces": list_workspaces()}
+    return {"workspaces": private_rooms.visible(list_workspaces())}
 
 
 @app.post("/workspaces")

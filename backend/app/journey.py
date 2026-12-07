@@ -843,7 +843,8 @@ def add_evidence(workspace: str, journey_id: str, req: EvidenceRequest):
     journey = load(workspace, journey_id)
     if 'encoding' in journey['stages']:
         raise HTTPException(409, 'Evidence is frozen once encoding has run; start a new journey to add records.')
-    if not hosted_real_data_allowed():
+    from .private_rooms import is_room
+    if not hosted_real_data_allowed() and not is_room(workspace):
         real = [index + 1 for index, item in enumerate(req.records) if item.consent != 'synthetic']
         if real:
             raise HTTPException(422, f"This hosted engine accepts synthetic records only (record(s) {', '.join(map(str, real))} "
