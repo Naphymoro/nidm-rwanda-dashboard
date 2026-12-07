@@ -15,8 +15,8 @@ const ENCODERS = [
 ];
 const STEPS = [
   {id:'setup', title:'Question & setup', icon:'pencil',
-   what:'Names what you want to learn and fixes, before you see any results, which topic word lists apply and who reads the notes.',
-   decide:'The research question, the topic, and who scores the notes: automatic, AI, human, or human and AI together.',
+   what:'Gives the analysis a project title, states what you want to learn, and fixes, before you see any results, which topic word lists apply and who reads the notes.',
+   decide:'The project title, the research question, the topic, and who scores the notes: automatic, AI, human, or human and AI together.',
    read:'Nothing is computed yet. Choosing the reader now, not after seeing scores, keeps the analysis honest.'},
   {id:'evidence', title:'Add evidence', icon:'clip',
    what:'Collects field notes: pasted text, a sample dataset, or an interview recording turned into a draft transcript you correct. Every note carries its place, source, period, language and permission.',
@@ -89,12 +89,12 @@ async function act(fn,okMsg){
 function render(){
   const root=$('workflow');root.replaceChildren();
   const head=el('div',{class:'wf-head'},
-    el('div',{},el('div',{class:'wf-kicker',text:'NDIM WORKFLOW'}),el('h1',{text:W.journey?W.journey.question:'Evidence to counter-narratives, step by step'})),
+    el('div',{},el('div',{class:'wf-kicker',text:'NDIM WORKFLOW'}),el('h1',{text:W.journey?(W.journey.title||W.journey.question):'Evidence to counter-narratives, step by step'}),W.journey?.title?el('p',{class:'wf-question',text:W.journey.question}):null),
     el('div',{class:'wf-head-actions'},
       el('select',{'aria-label':'Open an analysis',onchange:e=>{if(e.target.value==='new'){W.journey=null;W.step='setup';render();}else if(e.target.value)load(e.target.value);}},
         el('option',{value:'',text:W.list.length?`Open an analysis (${W.list.length})`:'No saved analyses yet'}),
         el('option',{value:'new',text:'＋ New analysis'}),
-        ...W.list.map(j=>el('option',{value:j.journey_id,text:`${j.question.slice(0,60)} · ${j.stages_done} steps`}))),
+        ...W.list.map(j=>el('option',{value:j.journey_id,text:`${(j.title||j.question).slice(0,60)} · ${j.stages_done} steps`}))),
       el('label',{class:'btn ghost wf-upload'},icon('resume'),'Repeat from a recipe',el('input',{type:'file',accept:'.json,application/json',hidden:'',onchange:e=>replayFile(e.target.files[0])}))));
   const rail=el('ol',{class:'wf-rail'},...STEPS.map((s,i)=>{const st=stepState(s);
     return el('li',{class:`wf-stop ${st} ${W.step===s.id?'active':''}`},el('button',{type:'button',disabled:st==='locked'?'':undefined,onclick:()=>{W.step=s.id;render();}},
@@ -138,7 +138,8 @@ function curve(traj,color='var(--accent)'){
 const PANELS={
   setup(){
     if(W.journey){const e=ENCODERS.find(x=>x.id===W.journey.encoder)||ENCODERS[0];
-      return [el('div',{class:'wf-facts'},fact('Question',W.journey.question),fact('Country',W.journey.country),fact('Topic',W.journey.topic.replace(/_/g,' ')),fact('Who reads the notes',e.name))];}
+      return [el('div',{class:'wf-facts'},fact('Project title',W.journey.title||'—'),fact('Question',W.journey.question),fact('Country',W.journey.country),fact('Topic',W.journey.topic.replace(/_/g,' ')),fact('Who reads the notes',e.name))];}
+    const title=el('input',{placeholder:'Example: Cookstoves · Kicukiro · Dec 2026',maxlength:120});
     const q=el('textarea',{rows:2,placeholder:'Example: What makes households in Kicukiro trust or doubt improved cookstoves?',maxlength:1000});
     const topic=el('select',{},...[['clean_cooking','Clean cooking'],['vaccines','Vaccines'],['ai_education','AI in the classroom'],['just_transition','Just transition']].map(([v,t])=>el('option',{value:v,text:t})));
     topic.value=W.draft.topic;topic.onchange=()=>W.draft.topic=topic.value;
@@ -146,11 +147,12 @@ const PANELS={
     const cards=el('div',{class:'wf-choices'},...ENCODERS.map(e=>el('label',{class:'wf-choice'+(W.draft.encoder===e.id?' on':'')},
       el('input',{type:'radio',name:'encoder',value:e.id,checked:W.draft.encoder===e.id?'':undefined,onchange:()=>{W.draft.encoder=e.id;render();}}),
       el('b',{text:e.name}),el('small',{text:e.text}))));
-    return [field('Research question',q),el('div',{class:'wf-row'},field('Topic (word lists)',topic),field('Country',country)),
+    return [field('Project title',title),field('Research question: what do you want to learn?',q),el('div',{class:'wf-row'},field('Topic (word lists)',topic),field('Country',country)),
       el('div',{class:'wf-label',text:'Who reads the notes (fixed for this analysis)'}),cards,
       el('div',{class:'wf-actions'},runBtn('Start the analysis',()=>act(async()=>{
+        if(title.value.trim().length<2)throw Error('Give the analysis a project title.');
         if(q.value.trim().length<8)throw Error('Write a research question of at least 8 characters.');
-        const j=await post(J(),{question:q.value.trim(),country:country.value.trim()||'Rwanda',topic:W.draft.topic,encoder:W.draft.encoder});
+        const j=await post(J(),{title:title.value.trim(),question:q.value.trim(),country:country.value.trim()||'Rwanda',topic:W.draft.topic,encoder:W.draft.encoder});
         await load(j.journey_id);W.step='evidence';W.list=(await api(J())).journeys||[];},'Analysis started. Add your evidence next.')))];
   },
   evidence(){
@@ -158,7 +160,8 @@ const PANELS={
     const locked=done('encoding');
     return [el('div',{class:'wf-sub',text:`${j.records.length} note(s) in this analysis`}),list,
       locked?el('p',{class:'muted',text:'Evidence is frozen once encoding has run.'}):el('div',{class:'wf-add'},
-        addPaste(),addSample(),addRecording())];
+        el('p',{class:'wf-tip',text:'Tip: bring notes in 10 at a time. Check and decide each batch (next step) before adding the next, so problems are caught early and Claude reads small batches.'}),
+        addCsv(),addPaste(),addSample(),addRecording())];
   },
   review(){
     const j=W.journey;if(!j.records.length)return [el('p',{class:'muted',text:'Add evidence first.'})];
@@ -258,6 +261,58 @@ function addPaste(){
     el('div',{class:'wf-actions'},runBtn('Add this note',()=>act(async()=>{
       if(!text.value.trim()||!place.value.trim()||!src.value.trim()||!period.value.trim())throw Error('Fill in the note, place, source and period.');
       await post(J(W.journey.journey_id)+'/evidence',{records:[{text:text.value.trim(),admin_unit:place.value.trim(),source_name:src.value.trim(),period:period.value.trim(),consent:consent.value}]});await refresh();},'Note added and checked.'),false)));
+}
+// CSV: one note per row; imported in batches of 10 with a preview first.
+const CSV_COLS={text:['text','note','narrative','transcript'],admin_unit:['admin_unit','place','location','district','sector'],source_name:['source_name','source','interview','id'],
+  period:['period','date','when'],consent:['consent','permission'],language:['language','lang'],source_type:['source_type','type'],translation_en:['translation_en','translation','english'],translation_checked_by:['translation_checked_by','checked_by','translator']};
+function parseCsv(text){
+  const rows=[];let row=[],cell='',q=false;text=text.replace(/^\uFEFF/,'');
+  for(let i=0;i<text.length;i++){const c=text[i];
+    if(q){if(c==='"'){if(text[i+1]==='"'){cell+='"';i++;}else q=false;}else cell+=c;}
+    else if(c==='"')q=true;else if(c===','||c===';'&&!text.includes(',')){row.push(cell);cell='';}
+    else if(c==='\n'||c==='\r'){if(c==='\r'&&text[i+1]==='\n')i++;row.push(cell);cell='';if(row.some(v=>v.trim()))rows.push(row);row=[];}
+    else cell+=c;}
+  row.push(cell);if(row.some(v=>v.trim()))rows.push(row);return rows;
+}
+function csvRecords(rows,defaults){
+  const head=rows[0].map(h=>h.trim().toLowerCase());const col={};
+  for(const [key,names] of Object.entries(CSV_COLS)){const i=head.findIndex(h=>names.includes(h));if(i>=0)col[key]=i;}
+  if(col.text===undefined)throw Error('The CSV needs a "text" column (the note itself). Download the template to see the columns.');
+  return rows.slice(1).map((r,n)=>{const get=k=>col[k]!==undefined?(r[col[k]]||'').trim():'';
+    const rec={text:get('text'),admin_unit:get('admin_unit')||defaults.place,source_name:get('source_name')||`${defaults.source} ${n+1}`,period:get('period')||defaults.period,
+      consent:['synthetic','research_use','unconfirmed'].includes(get('consent'))?get('consent'):defaults.consent,language:['en','rw','fr','other'].includes(get('language'))?get('language'):'en'};
+    const st=get('source_type');if(['field_note','interview','focus_group','survey_open_text','citizen_report','document'].includes(st))rec.source_type=st;
+    if(rec.language!=='en'&&get('translation_en')){rec.translation_en=get('translation_en');rec.translation_checked_by=get('translation_checked_by')||defaults.checker||'';}
+    const problems=[];if(!rec.text)problems.push('no text');if(!rec.admin_unit)problems.push('no place');if(!rec.period)problems.push('no period');
+    if(rec.language!=='en'&&!(rec.translation_en&&rec.translation_checked_by))problems.push('non-English without a checked translation');
+    if(rec.text.length>20000)problems.push('longer than 20,000 characters');
+    return {rec,problems};});
+}
+function addCsv(){
+  const file=el('input',{type:'file',accept:'.csv,text/csv'}),place=el('input',{placeholder:'Default place (if the CSV has none)'}),period=el('input',{placeholder:'Default period, e.g. 2026-Q4'}),source=el('input',{placeholder:'Source prefix, e.g. Interview',value:'Note'});
+  const consent=el('select',{},el('option',{value:'synthetic',text:'Synthetic teaching example'}),el('option',{value:'research_use',text:'Research use confirmed'}),el('option',{value:'unconfirmed',text:'Permission not yet confirmed'}));
+  const preview=el('div',{class:'wf-csv-preview'});let parsed=null;
+  const read=async()=>{preview.replaceChildren();parsed=null;W.error='';if(!file.files[0])return;
+    try{parsed=csvRecords(parseCsv(await file.files[0].text()),{place:place.value.trim(),period:period.value.trim(),source:source.value.trim()||'Note',consent:consent.value});}
+    catch(err){preview.append(el('p',{class:'bad',text:err.message}));return;}
+    const good=parsed.filter(p=>!p.problems.length).length,batches=Math.ceil(good/10);
+    preview.append(el('p',{class:'wf-sub',text:`${parsed.length} row(s): ${good} ready, ${parsed.length-good} with problems. Import will run in ${batches} batch(es) of up to 10.`}),
+      el('table',{class:'wf-table'},el('thead',{},el('tr',{},el('th',{text:'#'}),el('th',{text:'Place'}),el('th',{text:'Source'}),el('th',{text:'Period'}),el('th',{text:'Note'}),el('th',{text:'Check'}))),
+        el('tbody',{},...parsed.slice(0,60).map((p,i)=>el('tr',{},el('td',{text:String(i+1)}),el('td',{text:p.rec.admin_unit||'—'}),el('td',{text:p.rec.source_name}),el('td',{text:p.rec.period||'—'}),
+          el('td',{text:p.rec.text.slice(0,90)+(p.rec.text.length>90?'…':'')}),el('td',{class:p.problems.length?'bad':'',text:p.problems.join('; ')||'✓'}))))));};
+  for(const x of [file,place,period,source,consent])x.addEventListener('change',read);
+  const progress=el('span',{class:'wf-sub'});
+  return el('details',{class:'wf-adder',open:''},el('summary',{},icon('file'),'Upload a CSV (bulk, 10 at a time)'),
+    el('p',{class:'muted',text:'One note per row. Columns: text (required), place, source, period, consent, language, translation_en, translation_checked_by. Missing place, period or permission use the defaults below.'}),
+    el('div',{class:'wf-row'},file,el('button',{type:'button',class:'btn ghost',onclick:downloadTemplate},icon('down'),'CSV template')),
+    el('div',{class:'wf-row'},place,period,source,consent),preview,
+    el('div',{class:'wf-actions'},runBtn('Import the ready rows',()=>act(async()=>{
+      if(!parsed)throw Error('Choose a CSV file first.');const good=parsed.filter(p=>!p.problems.length).map(p=>p.rec);
+      if(!good.length)throw Error('No rows are ready: fix the problems shown in the preview.');
+      const total=Math.ceil(good.length/10);
+      for(let b=0;b<total;b++){progress.textContent=`Importing batch ${b+1} of ${total}…`;W.note=progress.textContent;
+        await post(J(W.journey.journey_id)+'/evidence',{records:good.slice(b*10,b*10+10)});}
+      await refresh();},`CSV imported in batches of 10. Check and decide the notes in the next step.`)),progress));
 }
 function addSample(){
   const pick=el('select',{},el('option',{value:'',text:'Loading samples…'}));

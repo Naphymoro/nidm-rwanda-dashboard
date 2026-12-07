@@ -196,6 +196,7 @@ class EvidenceItem(BaseModel):
 
 class JourneyCreate(BaseModel):
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    title: str | None = Field(default=None, min_length=2, max_length=120, description='Short project title, e.g. "Cookstoves · Kicukiro · Dec 2026".')
     question: str = Field(min_length=8, max_length=1000)
     country: str = Field(default='Rwanda', min_length=2, max_length=80)
     topic: Literal['clean_cooking', 'vaccines', 'ai_education', 'just_transition'] = Field(
@@ -766,6 +767,7 @@ def public(journey, full=False):
     rows, next_stage = progress(journey)
     body = {key: journey[key] for key in ('journey_id', 'workspace_id', 'question', 'country', 'created_at', 'updated_at')}
     body['topic'] = journey.get('topic', 'clean_cooking')
+    body['title'] = journey.get('title')
     body['encoder'] = journey.get('encoder', 'keyword')
     body['records'] = [{key: record[key] for key in ('record_id', 'admin_unit', 'source_name', 'source_type', 'period', 'language',
                                                      'consent', 'content_sha256', 'gate', 'review')} | {'excerpt': record['text'][:160]}
@@ -811,7 +813,7 @@ def stage_guide():
 @router.post('/workspaces/{workspace}/journeys', status_code=201)
 def create(workspace: str, req: JourneyCreate):
     store.folder(workspace)  # 404 for an unknown workspace
-    journey = {'journey_id': str(uuid4()), 'workspace_id': workspace, 'question': req.question, 'country': req.country, 'topic': req.topic,
+    journey = {'journey_id': str(uuid4()), 'workspace_id': workspace, **({'title': req.title} if req.title else {}), 'question': req.question, 'country': req.country, 'topic': req.topic,
                'encoder': req.encoder, 'created_at': store.now(), 'records': [], 'stages': {}, 'events': []}
     log(journey, 'created', 'Journey created', code_version=fingerprint())
     save(journey)
@@ -826,7 +828,7 @@ def listing(workspace: str):
             journey = load(workspace, file.stem)
         except HTTPException:
             continue
-        rows.append({'journey_id': journey['journey_id'], 'question': journey['question'], 'created_at': journey['created_at'],
+        rows.append({'journey_id': journey['journey_id'], 'title': journey.get('title'), 'question': journey['question'], 'created_at': journey['created_at'],
                      'updated_at': journey['updated_at'], 'stages_done': len(journey['stages'])})
     return {'journeys': sorted(rows, key=lambda row: row['created_at'], reverse=True)}
 

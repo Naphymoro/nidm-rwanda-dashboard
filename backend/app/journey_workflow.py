@@ -143,7 +143,7 @@ def recipe(workspace: str, journey_id: str):
     codes = (journey.get('human_codes') or {})
     return {
         'ndim_recipe': 1, 'made_at': store.now(), 'journey_id': journey['journey_id'],
-        'code_version': created.get('code_version'), 'question': journey['question'], 'country': journey['country'],
+        'code_version': created.get('code_version'), 'title': journey.get('title'), 'question': journey['question'], 'country': journey['country'],
         'topic': journey.get('topic', 'clean_cooking'), 'encoder': journey.get('encoder', 'keyword'),
         'records': [{key: record.get(key) for key in RECORD_FIELDS if record.get(key) is not None} for record in records],
         'decisions': [{'index': index[r['record_id']], 'decision': r['review']['decision'], 'reason': r['review'].get('reason')}
@@ -171,7 +171,7 @@ def replay(req: Replay):
         raise HTTPException(422, 'This is not an NDIM recipe (ndim_recipe: 1).')
     ws = req.workspace_id
     try:
-        made = J.create(ws, J.JourneyCreate(question=r['question'], country=r.get('country', 'Rwanda'),
+        made = J.create(ws, J.JourneyCreate(title=(('Repeat: ' + r['title'])[:120] if r.get('title') else None), question=r['question'], country=r.get('country', 'Rwanda'),
                                             topic=r.get('topic', 'clean_cooking'), encoder=r.get('encoder', 'keyword')))
         jid = made['journey_id']
         added = J.add_evidence(ws, jid, J.EvidenceRequest(records=[J.EvidenceItem(**rec) for rec in r['records']]))
