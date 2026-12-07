@@ -42,12 +42,16 @@ const STEPS = [
    what:'Builds the knowledge graph (places, themes, signals) and the inoculation lab: pre-bunking messages, refutations and short counter-messages drafted from the diagnosis of each rumour.',
    decide:'Which drafts are worth testing. Every draft needs human review and editing before any use; NDIM never posts anything.',
    read:'A pre-bunk warns before a rumour arrives; a refutation answers it after; counter-messages must be truthful and cite evidence.'},
+  {id:'narratives', title:'Narratives & clusters', icon:'list',
+   what:'Shows the narratives people tell (from a narrative coding of every answer), the groups of people who tell the same narratives, three graphs, and the narrative sandbox: counter-narratives drafted from participants\' own words and tested per site in the twin.',
+   decide:'Upload the narrative coding (from your coders, or Claude working from the codebook), how many groups to look at, and which counter-narratives deserve a test with people.',
+   read:'Groups are of people, not words. Below 0.7 stability call them tendencies, not groups. Campaign effects are assumptions, adoption figures are simulated, trust and barrier come from the coding.'},
   {id:'report', title:'Report & repeat', icon:'down',
    what:'Assembles the evidence grade, model summary and full audit trail into a policy draft, and saves a recipe: everything needed for someone else to repeat this analysis and check they get the same numbers.',
    decide:'Approve the policy draft export in your own words.',
    read:'Automatic and human journeys repeat exactly. With AI reading, scores repeat approximately (about ±0.1), so the repeat shows what changed.'},
 ];
-const STAGE_OF = {setup:[], evidence:['intake','gate'], review:['repository'], encoding:['encoding'], model:['compartmental','agents','digital','bayes','rl'], sandbox:[], counter:['graph','inoculation'], report:['policy']};
+const STAGE_OF = {narratives:[], setup:[], evidence:['intake','gate'], review:['repository'], encoding:['encoding'], model:['compartmental','agents','digital','bayes','rl'], sandbox:[], counter:['graph','inoculation'], report:['policy']};
 
 function done(id){return W.journey?.stages?.find(s=>s.id===id)?.status==='done';}
 function stepState(step){
@@ -55,6 +59,7 @@ function stepState(step){
   const ids=STAGE_OF[step.id];
   if(step.id==='setup')return 'done';
   if(step.id==='sandbox')return W.sandbox?'done':done('encoding')?'ready':'locked';
+  if(step.id==='narratives')return W.narr?.journey===j.journey_id&&W.narr.coding?'done':done('encoding')?'ready':'locked';
   if(step.id==='review')return j.records.length&&j.records.every(r=>r.review)?'done':j.records.length?'ready':'locked';
   if(step.id==='evidence')return j.records.length?'done':'ready';
   if(ids.every(done))return 'done';
@@ -243,6 +248,31 @@ const PANELS={
       ino?el('div',{},story('inoculation'),drafts(ino),details(ino)):el('div',{class:'wf-actions'},runBtn('Draft counter-narratives',()=>stage('inoculation')))));
     return parts;
   },
+  narratives(){
+    const j=W.journey;if(!done('encoding'))return [el('p',{class:'muted',text:'Run encoding (step 4) first.'})];
+    if(W.narr?.journey!==j.journey_id){loadNarr();return [el('p',{class:'muted',text:'Loading the narratives…'})];}
+    const n=W.narr,parts=[];
+    const upload=el('input',{type:'file',accept:'.json,application/json'});
+    upload.onchange=()=>act(async()=>{const body=JSON.parse(await upload.files[0].text());await api(J(j.journey_id)+'/narratives/coding',{method:'PUT',body:JSON.stringify(body)});W.narr=null;},'Narrative coding saved.');
+    if(!n.coding)return [el('p',{text:'No narrative coding yet. Upload a coding file (JSON: coder, codebook, codings with record_id, statement, type, direction, label, family, confidence and an optional arc per answer).'}),field('Narrative coding file',upload)];
+    const c=n.clusters,stable=c.stability_ari>=0.7;
+    parts.push(el('div',{class:'wf-facts'},fact('People (tellers)',c.tellers),fact('Narratives',c.narratives),fact('Families',c.families),fact('Groups (k)',c.k),
+        fact('Stability',`${c.stability_ari.toFixed(2)} · ${stable?'groups':'tendencies'}`),fact('Silhouette',c.silhouette.toFixed(2))),
+      el('p',{class:'muted',text:`Coding: ${n.coding.coder||'—'}${n.coding.codebook?' · codebook '+n.coding.codebook:''}. ${c.stability_note||''}`}),
+      el('div',{class:'wf-row'},el('label',{class:'wf-field'},el('span',{text:'Look at a different number of groups'}),
+        el('select',{onchange:e=>{W.narr=null;W.k=e.target.value?+e.target.value:null;render();}},el('option',{value:'',text:`Automatic (${c.k})`}),...[2,3,4,5,6,7,8].map(k=>el('option',{value:k,text:String(k),selected:W.k===k?'':undefined}))))),
+      el('div',{class:'wf-clusters'},...c.clusters.map(x=>el('div',{class:'wf-cluster'},el('b',{text:`${x.cluster_id} · ${x.tellers} people · ${x.stance}`}),el('p',{text:x.name}),
+        el('small',{class:'muted',text:`trust ${x.trust_mean?.toFixed?.(2)??'—'} · barrier ${x.barrier_mean?.toFixed?.(2)??'—'} · hearsay ${Math.round((x.hearsay_share||0)*100)}%`})))),
+      el('div',{class:'wf-actions'},el('button',{type:'button',class:'btn',onclick:()=>local(gStatus,async()=>{const r=await fetch(apiBase+J(j.journey_id)+'/narratives/graphs'+(W.k?'?k='+W.k:''),{headers:headers()});
+        if(!r.ok)throw Error(await errorText(r));gFrame.srcdoc=await r.text();gFrame.hidden=false;},'Graphs below.')},icon('list'),'Show the three graphs'),gStatus),gFrame);
+    const ctx=el('select',{},el('option',{value:'no_stoves',text:'Participants did NOT receive stoves'}),el('option',{value:'with_stoves',text:'With stoves, as observed'}));
+    parts.push(el('div',{class:'wf-substep'},el('h3',{text:'Narrative sandbox: counter-narratives'}),
+      el('p',{class:'muted',text:'Drafts 3 counter-narratives for each narrative that leans away from clean cooking, from the participants\' own words, checks them (no zero-risk promises, fear or shame, never opening with the myth, quotes word for word) and tests each per site in the twin. With Claude reading allowed, the narratives and quotes are sent to Anthropic.'}),
+      el('div',{class:'wf-actions'},ctx,runBtn('Draft and test counter-narratives',()=>act(async()=>{await post('/engine/sandbox/narratives',{journey_id:j.journey_id,workspace_id:ws(),context:ctx.value,generator:'auto',candidates_per_target:3,max_targets:4});W.narr=null;},'Counter-narratives drafted and tested.'))),
+      n.runs.length?el('label',{class:'wf-field'},el('span',{text:'Results'}),el('select',{onchange:e=>{W.runId=e.target.value;W.run=null;render();}},...n.runs.map(r=>el('option',{value:r.run_id,selected:W.runId===r.run_id?'':undefined,text:`${(r.context||r.scenario||'').replace('_',' ')} · ${r.created_at?.slice(0,16).replace('T',' ')}`})))):null,
+      runView()));
+    return parts;
+  },
   report(){
     const j=W.journey;const parts=[];
     if(done('policy'))parts.push(story('policy'),details(out('policy'),'Policy draft (full)'));
@@ -256,6 +286,28 @@ const PANELS={
     return parts;
   },
 };
+const gStatus=el('span',{class:'wf-status'}),gFrame=el('iframe',{class:'wf-graphs',hidden:'',title:'Cluster map, story flow and site heatmap',sandbox:''});
+async function loadNarr(){
+  const j=W.journey,base=J(j.journey_id);
+  const coding=await api(base+'/narratives/coding').catch(()=>null);
+  const clusters=coding?await api(base+'/narratives/clusters'+(W.k?'?k='+W.k:'')).catch(err=>({error:err.message})):null;
+  const runs=(await api(base+'/sandbox-runs').catch(()=>({runs:[]}))).runs.filter(r=>r.kind==='narratives');
+  W.narr={journey:j.journey_id,coding,clusters,runs};if(runs.length&&!runs.some(r=>r.run_id===W.runId))W.runId=runs[0].run_id;render();
+}
+function runView(){
+  if(!W.runId)return null;
+  if(!W.run||W.run.run_id!==W.runId){api(J(W.journey.journey_id)+'/sandbox-runs/'+W.runId).then(r=>{W.run=r;render();}).catch(()=>{});return el('p',{class:'muted',text:'Loading the result…'});}
+  const r=W.run,pts=v=>typeof v==='number'?(v*100).toFixed(1)+' pts':'—';
+  return el('div',{class:'wf-runview'},el('div',{class:'callout warn'},icon('alert'),el('span',{text:r.banner})),
+    el('h4',{text:'Best counter-narrative per site'}),
+    el('table',{class:'wf-table'},el('thead',{},el('tr',{},el('th',{text:'Site'}),el('th',{text:'Best'}),el('th',{text:'Strategy'}),el('th',{text:'Gain (simulated)'}),el('th',{text:'Clear winner?'}))),
+      el('tbody',{},...r.decision.map(d=>el('tr',{},el('td',{text:d.site}),el('td',{text:d.title}),el('td',{text:d.strategy.replace(/_/g,' ')}),el('td',{text:pts(d.gain)}),el('td',{text:d.clear_winner?'yes':'no: close runner-up'}))))),
+    r.combined_campaign?el('p',{class:'muted',text:`Combined campaign: ${pts(r.combined_campaign.all_sites.central.gain)} (${pts(r.combined_campaign.all_sites.low.gain)} to ${pts(r.combined_campaign.all_sites.high.gain)}). ${r.combined_campaign.note}`}):null,
+    el('h4',{text:`Candidates (${r.candidates.length} kept, ${r.rejected.length} rejected by the checks)`}),
+    el('div',{class:'wf-drafts'},...r.candidates.map(c=>el('div',{class:'wf-draft'},el('h4',{text:`${c.title} · ${c.strategy.replace(/_/g,' ')} · answers ${c.target_id.replace(/-/g,' ')}`}),
+      el('p',{text:c.story}),el('small',{class:'muted',text:`Messenger: ${c.messenger} · channel: ${c.channel} · why: ${c.mechanism} · gain ${pts(c.all_sites?.central?.gain)} (${pts(c.all_sites?.low?.gain)}–${pts(c.all_sites?.high?.gain)})`})))),
+    el('p',{class:'wf-limits',text:'Levers are assumptions, adoption is simulated, trust and barrier come from the coding. A generated narrative is a hypothesis to test with people, not a proven message.'}));
+}
 function fact(label,value){return el('div',{class:'wf-fact'},el('small',{text:label}),el('b',{text:value??'—'}));}
 function field(label,input){return el('label',{class:'wf-field'},el('span',{text:label}),input);}
 function noteRow(r,editable){

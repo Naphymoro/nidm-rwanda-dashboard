@@ -9,6 +9,7 @@ Nothing here writes to the journey: the journey file is only read (journey.load)
 own in-memory store keyed by run id, apart from the journey's records, evidence and exports. Every output is labelled
 hypothetical. Messages are rule-based (offline); they are drafts for a workshop to test, not field-tested texts.
 """
+import logging
 import re
 import threading
 from collections import OrderedDict
@@ -353,6 +354,13 @@ def summary_text(scenario, assumptions, base_end, cf_end, prebunks, counters, mo
 
 
 def store_run(run):
+    """Kept in memory for the session, and on disk beside the journey (journey_workflow.save_run) so it outlives a restart
+    and sits under the same access rules as the journey's project."""
+    try:
+        from .journey_workflow import save_run
+        save_run(run)
+    except Exception as err:  # never lose the answer because the copy could not be written
+        logging.getLogger(__name__).warning('sandbox run not saved to disk: %s', err)
     with _LOCK:
         _RUNS[run['run_id']] = run
         while len(_RUNS) > MAX_RUNS:
@@ -435,4 +443,6 @@ def get_run(run_id: str):
         run = _RUNS.get(run_id)
     if not run:
         raise HTTPException(404, 'Sandbox run not found (runs are kept in memory until the engine restarts)')
+    from .private_rooms import require
+    require(run.get('workspace_id') or '')
     return run

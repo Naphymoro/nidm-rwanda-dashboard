@@ -16,6 +16,7 @@ approximately (claude_encoder.REPEATABLE).
 """
 from __future__ import annotations
 
+import re
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException
@@ -280,3 +281,43 @@ def editable_copy(workspace: str, journey_id: str):
         journey['title'] = r['title']
         J.save(journey)
     return J.public(journey)
+
+
+# ---------------------------------------------------------------- sandbox runs saved beside the journey
+def _runs_dir(workspace):
+    return store.folder(workspace).parent / 'sandbox-runs'  # store.folder applies the private-room check
+
+
+def save_run(run):
+    if not run.get('workspace_id') or not run.get('run_id'):
+        return
+    store.atomic_write(_runs_dir(run['workspace_id']) / f"{run['run_id']}.json", run)
+
+
+@router.get('/workspaces/{workspace}/journeys/{journey_id}/sandbox-runs')
+def list_runs(workspace: str, journey_id: str):
+    J.load(workspace, journey_id)
+    rows = []
+    for path in sorted(_runs_dir(workspace).glob('*.json')):
+        try:
+            run = __import__('json').loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        if run.get('journey_id') == journey_id:
+            rows.append({k: run.get(k) for k in ('run_id', 'created_at', 'kind', 'scenario', 'context')}
+                        | {'gain': (run.get('difference') or {}).get('final_adoption')})
+    return {'runs': sorted(rows, key=lambda r: r['created_at'] or '', reverse=True)}
+
+
+@router.get('/workspaces/{workspace}/journeys/{journey_id}/sandbox-runs/{run_id}')
+def read_run(workspace: str, journey_id: str, run_id: str):
+    J.load(workspace, journey_id)
+    if not re.fullmatch(r'[0-9a-f-]{36}', run_id):
+        raise HTTPException(404, 'Run not found')
+    path = _runs_dir(workspace) / f'{run_id}.json'
+    if not path.exists():
+        raise HTTPException(404, 'Run not found')
+    run = __import__('json').loads(path.read_text(encoding='utf-8'))
+    if run.get('journey_id') != journey_id:
+        raise HTTPException(404, 'Run not found')
+    return run
