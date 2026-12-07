@@ -115,7 +115,7 @@ function render(){
     explainer(step),
     W.error?el('div',{class:'callout error'},icon('alert'),el('span',{text:W.error})):null,
     W.note?el('div',{class:'callout ok'},icon('check'),el('span',{text:W.note})):null,
-    el('div',{class:'wf-panel'},...(PANELS[step.id]()||[])),
+    el('div',{class:'wf-panel'},...(()=>{try{return PANELS[step.id]()||[];}catch(err){console.error(err);return [el('div',{class:'callout error'},icon('alert'),el('span',{text:'This step could not be shown: '+err.message}))];}})()),
     nav(step));
   root.append(head,el('div',{class:'wf-grid'},rail,body));
   if(W.busy)root.append(el('div',{class:'wf-busy'},icon('spin','spin'),'Working…'));
@@ -255,9 +255,10 @@ const PANELS={
     const upload=el('input',{type:'file',accept:'.json,application/json'});
     upload.onchange=()=>act(async()=>{const body=JSON.parse(await upload.files[0].text());await api(J(j.journey_id)+'/narratives/coding',{method:'PUT',body:JSON.stringify(body)});W.narr=null;},'Narrative coding saved.');
     if(!n.coding)return [el('p',{text:'No narrative coding yet. Upload a coding file (JSON: coder, codebook, codings with record_id, statement, type, direction, label, family, confidence and an optional arc per answer).'}),field('Narrative coding file',upload)];
-    const c=n.clusters,stable=c.stability_ari>=0.7;
+    const c=n.clusters;if(c?.error)return [el('div',{class:'callout error'},icon('alert'),el('span',{text:c.error}))];
+    const f2=v=>typeof v==='number'?v.toFixed(2):'—',stable=typeof c.stability_ari==='number'&&c.stability_ari>=0.7;
     parts.push(el('div',{class:'wf-facts'},fact('People (tellers)',c.tellers),fact('Narratives',c.narratives),fact('Families',c.families),fact('Groups (k)',c.k),
-        fact('Stability',`${c.stability_ari.toFixed(2)} · ${stable?'groups':'tendencies'}`),fact('Silhouette',c.silhouette.toFixed(2))),
+        fact('Stability',typeof c.stability_ari==='number'?`${f2(c.stability_ari)} · ${stable?'groups':'tendencies'}`:'not computed (too few people)'),fact('Silhouette',f2(c.silhouette))),
       el('p',{class:'muted',text:`Coding: ${n.coding.coder||'—'}${n.coding.codebook?' · codebook '+n.coding.codebook:''}. ${c.stability_note||''}`}),
       el('div',{class:'wf-row'},el('label',{class:'wf-field'},el('span',{text:'Look at a different number of groups'}),
         el('select',{onchange:e=>{W.narr=null;W.k=e.target.value?+e.target.value:null;render();}},el('option',{value:'',text:`Automatic (${c.k})`}),...[2,3,4,5,6,7,8].map(k=>el('option',{value:k,text:String(k),selected:W.k===k?'':undefined}))))),
@@ -306,6 +307,7 @@ function runView(){
     el('h4',{text:`Candidates (${r.candidates.length} kept, ${r.rejected.length} rejected by the checks)`}),
     el('div',{class:'wf-drafts'},...r.candidates.map(c=>el('div',{class:'wf-draft'},el('h4',{text:`${c.title} · ${c.strategy.replace(/_/g,' ')} · answers ${c.target_id.replace(/-/g,' ')}`}),
       el('p',{text:c.story}),el('small',{class:'muted',text:`Messenger: ${c.messenger} · channel: ${c.channel} · why: ${c.mechanism} · gain ${pts(c.all_sites?.central?.gain)} (${pts(c.all_sites?.low?.gain)}–${pts(c.all_sites?.high?.gain)})`})))),
+    r.rejected.length?el('details',{class:'wf-details'},el('summary',{text:`Why ${r.rejected.length} candidate(s) were rejected`}),el('ul',{class:'wf-list'},...r.rejected.map(x=>el('li',{text:`${x.title||x.strategy}: ${(x.problems||[]).join('; ')}`})))):null,
     el('p',{class:'wf-limits',text:'Levers are assumptions, adoption is simulated, trust and barrier come from the coding. A generated narrative is a hypothesis to test with people, not a proven message.'}));
 }
 function fact(label,value){return el('div',{class:'wf-fact'},el('small',{text:label}),el('b',{text:value??'—'}));}
