@@ -1215,7 +1215,7 @@ function paintAgent(){
   const on=agentOn(), mine=state.personal?.key&&state.agent;
   const model=mine?(state.personal.model||state.agent.personal?.find(p=>p.provider===state.personal.provider)?.model||state.personal.provider):state.agent?.model;
   $('model-badge').hidden=!on;$('model-badge').textContent=on?(mine?`${model} · your key`:(state.agent.model_label||model)):'';$('model-badge').title=on?model:'';
-  if(!document.body.dataset.locked)document.querySelector('.welcome p').textContent=on?'Ask a research question, explore the manual, or plan an experiment.':'What would you like to investigate?';
+  if(!document.body.dataset.locked)document.querySelector('.welcome p').textContent=on?'Turn field notes into adoption scenarios, a what-if sandbox and counter-narratives. Ask, or open the Workflow.':'Which narrative do you want to understand, model or answer today?';
   document.querySelector('.disclaimer').textContent=on?`Answers are written by ${mine?model:(state.agent.model_label||model)}${mine?', with your own key':''}. Scientific results come only from NDIM's local tools, and nothing runs until you click Run.`:'NDIM runs local scientific tools, not an AI model. Scores are heuristics and scenarios are illustrative, so check them against the evidence.';
 }
 

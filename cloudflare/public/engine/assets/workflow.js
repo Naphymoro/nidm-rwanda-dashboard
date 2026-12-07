@@ -1,0 +1,341 @@
+/* NDIM workflow: the journey as guided steps, from evidence to counter-narratives and a repeatable report.
+   Uses chat.js helpers ($, el, icon, api, apiBase, headers, markdown, state). Every computing step calls the same
+   engine routes as the chat's journey card; decisions stay on buttons only the researcher presses. */
+(function(){
+const W = {journey:null, list:[], step:'setup', busy:false, samples:null, draft:{encoder:'keyword', topic:'clean_cooking'}, sandbox:null, codes:{}, coder:''};
+const ws = () => state.workspace || 'ndim-core';
+const J = (id='') => `/engine/workspaces/${encodeURIComponent(ws())}/journeys${id?'/'+id:''}`;
+const post = (url, body) => api(url, {method:'POST', body:JSON.stringify(body||{})});
+
+const ENCODERS = [
+  {id:'keyword', name:'Automatic · keyword reader', short:'Automatic', text:'Offline. Counts trust, barrier and rumour words from fixed lists. Fast and exactly repeatable, but it reads words, not meaning.'},
+  {id:'claude', name:'AI · Claude reads the notes', short:'AI', text:'Claude scores each note and quotes the words it relied on; keyword scores are shown beside it. Only research-use or synthetic notes without personal data are sent.'},
+  {id:'human', name:'Human · you score each note', short:'Human', text:'You (or your team) give each accepted note a trust and a barrier score and its themes. The models use your scores; the keyword scores are shown for comparison.'},
+  {id:'human_ai', name:'Human + AI · both, compared', short:'Human + AI', text:'You score each note and Claude reads it too. The models use the average, and NDIM reports how far apart you and the AI were.'},
+];
+const STEPS = [
+  {id:'setup', title:'Question & setup', icon:'pencil',
+   what:'Names what you want to learn and fixes, before you see any results, which topic word lists apply and who reads the notes.',
+   decide:'The research question, the topic, and who scores the notes: automatic, AI, human, or human and AI together.',
+   read:'Nothing is computed yet. Choosing the reader now, not after seeing scores, keeps the analysis honest.'},
+  {id:'evidence', title:'Add evidence', icon:'clip',
+   what:'Collects field notes: pasted text, a sample dataset, or an interview recording turned into a draft transcript you correct. Every note carries its place, source, period, language and permission.',
+   decide:'What goes in, and the permission for each note (research use confirmed, synthetic, or not yet confirmed).',
+   read:'Each note is checked automatically as it arrives (next step). Recordings are never stored: only the corrected text is kept.'},
+  {id:'review', title:'Check & decide', icon:'check',
+   what:'The gate checks each note for missing details, personal data (names, phone numbers, ID numbers), sensitive topics and instruction-like text. You then accept or reject each note.',
+   decide:'Accept or reject every note. A flagged note can only be accepted with a written reason.',
+   read:'Only accepted notes reach any model. Green = eligible, amber = look before accepting, red = blocked.'},
+  {id:'encoding', title:'Encode the notes', icon:'spark',
+   what:'Turns each accepted note into numbers the models can use: trust (0–1), adoption barrier (0–1), themes and misinformation risk.',
+   decide:'With Human coding: your scores for every note. Otherwise just run it.',
+   read:'Trust near 0.5 and barrier near 0.33 mean the note says little either way. Scores are interpretations, not measurements; compare readers where you have them.'},
+  {id:'model', title:'Model & digital twin', icon:'flask',
+   what:'Runs the population model (who moves from unaware to adopting over time) and the household network model, then the digital twin, which re-runs the model with what you observed in the field, then the Bayesian update and the action ranking.',
+   decide:'Your field observations for the twin: the adoption you observed and any shift in trust or barrier you saw. There are no defaults.',
+   read:'Curves are illustrative scenarios in model days, not forecasts. The constants are hand-set until calibrated to real adoption data.'},
+  {id:'sandbox', title:'Sandbox: what if?', icon:'resume',
+   what:'Asks a counterfactual: what might this study have looked like if participants had NOT received stoves? The model is re-run with eight named assumptions and the rumours own use would have answered are ranked first.',
+   decide:'Nothing to approve: it is a hypothetical. You can re-run it as often as you like.',
+   read:'The difference between the two curves is the stoves\' illustrative effect under those assumptions. Nothing here is written into the journey or its report.'},
+  {id:'counter', title:'Counter-narratives', icon:'book',
+   what:'Builds the knowledge graph (places, themes, signals) and the inoculation lab: pre-bunking messages, refutations and short counter-messages drafted from the diagnosis of each rumour.',
+   decide:'Which drafts are worth testing. Every draft needs human review and editing before any use; NDIM never posts anything.',
+   read:'A pre-bunk warns before a rumour arrives; a refutation answers it after; counter-messages must be truthful and cite evidence.'},
+  {id:'report', title:'Report & repeat', icon:'down',
+   what:'Assembles the evidence grade, model summary and full audit trail into a policy draft, and saves a recipe: everything needed for someone else to repeat this analysis and check they get the same numbers.',
+   decide:'Approve the policy draft export in your own words.',
+   read:'Automatic and human journeys repeat exactly. With AI reading, scores repeat approximately (about ±0.1), so the repeat shows what changed.'},
+];
+const STAGE_OF = {setup:[], evidence:['intake','gate'], review:['repository'], encoding:['encoding'], model:['compartmental','agents','digital','bayes','rl'], sandbox:[], counter:['graph','inoculation'], report:['policy']};
+
+function done(id){return W.journey?.stages?.find(s=>s.id===id)?.status==='done';}
+function stepState(step){
+  const j=W.journey; if(!j)return step.id==='setup'?'current':'locked';
+  const ids=STAGE_OF[step.id];
+  if(step.id==='setup')return 'done';
+  if(step.id==='sandbox')return W.sandbox?'done':done('encoding')?'ready':'locked';
+  if(step.id==='review')return j.records.length&&j.records.every(r=>r.review)?'done':j.records.length?'ready':'locked';
+  if(step.id==='evidence')return j.records.length?'done':'ready';
+  if(ids.every(done))return 'done';
+  if(step.id==='encoding')return j.records.some(r=>r.review?.decision==='accept')?'ready':'locked';
+  if(step.id==='model'||step.id==='counter')return done('encoding')?'ready':'locked';
+  if(step.id==='report')return ['digital','bayes','rl','graph','inoculation'].every(done)?'ready':'locked';
+  return 'locked';
+}
+
+// ---------- shell ----------
+function show(on){
+  document.body.dataset.view=on?'workflow':'chat';
+  $('view-chat').classList.toggle('on',!on);$('view-workflow').classList.toggle('on',on);
+  if(on)open();
+}
+async function open(){
+  try{W.list=(await api(J())).journeys||[];}catch(err){W.list=[];W.error=err.message;}
+  render();
+}
+async function load(id){
+  W.journey=await api(J(id)+'?full=true');W.sandbox=null;W.codes={};
+  W.step=(STEPS.find(s=>['ready','current'].includes(stepState(s)))||STEPS[STEPS.length-1]).id;
+  render();
+}
+async function refresh(){W.journey=await api(J(W.journey.journey_id)+'?full=true');render();}
+async function act(fn,okMsg){
+  if(W.busy)return;W.busy=true;W.note='';render();
+  try{await fn();if(okMsg)W.note=okMsg;W.error='';}catch(err){W.error=err.message;}
+  W.busy=false;render();
+}
+
+function render(){
+  const root=$('workflow');root.replaceChildren();
+  const head=el('div',{class:'wf-head'},
+    el('div',{},el('div',{class:'wf-kicker',text:'NDIM WORKFLOW'}),el('h1',{text:W.journey?W.journey.question:'Evidence to counter-narratives, step by step'})),
+    el('div',{class:'wf-head-actions'},
+      el('select',{'aria-label':'Open an analysis',onchange:e=>{if(e.target.value==='new'){W.journey=null;W.step='setup';render();}else if(e.target.value)load(e.target.value);}},
+        el('option',{value:'',text:W.list.length?`Open an analysis (${W.list.length})`:'No saved analyses yet'}),
+        el('option',{value:'new',text:'＋ New analysis'}),
+        ...W.list.map(j=>el('option',{value:j.journey_id,text:`${j.question.slice(0,60)} · ${j.stages_done} steps`}))),
+      el('label',{class:'btn ghost wf-upload'},icon('resume'),'Repeat from a recipe',el('input',{type:'file',accept:'.json,application/json',hidden:'',onchange:e=>replayFile(e.target.files[0])}))));
+  const rail=el('ol',{class:'wf-rail'},...STEPS.map((s,i)=>{const st=stepState(s);
+    return el('li',{class:`wf-stop ${st} ${W.step===s.id?'active':''}`},el('button',{type:'button',disabled:st==='locked'?'':undefined,onclick:()=>{W.step=s.id;render();}},
+      el('span',{class:'wf-num'},st==='done'?icon('check'):String(i+1)),el('span',{class:'wf-stop-text'},el('b',{text:s.title}),el('small',{text:st==='done'?'Done':st==='locked'?'Waiting for an earlier step':'Ready'}))));}));
+  const step=STEPS.find(s=>s.id===W.step);
+  const body=el('section',{class:'wf-body'},
+    el('div',{class:'wf-step-title'},el('span',{class:'wf-step-icon'},icon(step.icon)),el('div',{},el('div',{class:'wf-kicker',text:`STEP ${STEPS.indexOf(step)+1} OF ${STEPS.length}`}),el('h2',{text:step.title}))),
+    explainer(step),
+    W.error?el('div',{class:'callout error'},icon('alert'),el('span',{text:W.error})):null,
+    W.note?el('div',{class:'callout ok'},icon('check'),el('span',{text:W.note})):null,
+    el('div',{class:'wf-panel'},...(PANELS[step.id]()||[])),
+    nav(step));
+  root.append(head,el('div',{class:'wf-grid'},rail,body));
+  if(W.busy)root.append(el('div',{class:'wf-busy'},icon('spin','spin'),'Working…'));
+}
+function explainer(step){
+  return el('details',{class:'wf-explain',open:''},el('summary',{},icon('cap'),'What this step does'),
+    el('dl',{},el('dt',{text:'What happens'}),el('dd',{text:step.what}),el('dt',{text:'What you decide'}),el('dd',{text:step.decide}),el('dt',{text:'How to read it'}),el('dd',{text:step.read})));
+}
+function nav(step){
+  const i=STEPS.indexOf(step),next=STEPS[i+1],prev=STEPS[i-1];
+  return el('div',{class:'wf-nav'},prev?el('button',{type:'button',class:'btn ghost',onclick:()=>{W.step=prev.id;render();}},icon('back'),prev.title):el('span'),
+    next?el('button',{type:'button',class:'btn primary',disabled:stepState(next)==='locked'?'':undefined,onclick:()=>{W.step=next.id;W.note='';render();}},'Next: '+next.title):el('span'));
+}
+const story=(stage)=>{const p=W.journey?.presentation?.stages?.[stage];if(!p)return null;
+  return el('div',{class:'wf-story'},p.explanation?el('div',{class:'md',html:markdown(p.explanation)}):null,
+    ...(p.sentences||[]).map(s=>el('p',{text:s})),p.limits?el('p',{class:'wf-limits',text:'Limits: '+(Array.isArray(p.limits)?p.limits.join(' '):p.limits)}):null);};
+const details=(obj,label='Details (numbers)')=>obj?el('details',{class:'wf-details'},el('summary',{text:label}),el('pre',{text:JSON.stringify(obj,null,1).slice(0,20000)})):null;
+const runBtn=(label,fn,primary=true)=>el('button',{type:'button',class:'btn '+(primary?'primary':''),disabled:W.busy?'':undefined,onclick:fn},icon('play'),label);
+const stage=(id,body={})=>act(async()=>{await post(J(W.journey.journey_id)+'/stages/'+id,body);await refresh();});
+const out=(id)=>W.journey?.outputs?.[id];
+const pct=v=>typeof v==='number'?Math.round(v*100)+'%':'—';
+function curve(traj,color='var(--accent)'){
+  if(!traj?.length)return null;const w=520,h=120,max=traj.length-1;
+  const pts=traj.map((p,i)=>`${(i/max*w).toFixed(1)},${(h-(p.adoption||0)*h).toFixed(1)}`).join(' ');
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox',`0 0 ${w} ${h}`);svg.setAttribute('class','wf-curve');svg.setAttribute('preserveAspectRatio','none');
+  svg.innerHTML=`<polyline points="${pts}" fill="none" stroke="${color}" stroke-width="2.5"/>`;return svg;
+}
+
+// ---------- step panels ----------
+const PANELS={
+  setup(){
+    if(W.journey){const e=ENCODERS.find(x=>x.id===W.journey.encoder)||ENCODERS[0];
+      return [el('div',{class:'wf-facts'},fact('Question',W.journey.question),fact('Country',W.journey.country),fact('Topic',W.journey.topic.replace(/_/g,' ')),fact('Who reads the notes',e.name))];}
+    const q=el('textarea',{rows:2,placeholder:'Example: What makes households in Kicukiro trust or doubt improved cookstoves?',maxlength:1000});
+    const topic=el('select',{},...[['clean_cooking','Clean cooking'],['vaccines','Vaccines'],['ai_education','AI in the classroom'],['just_transition','Just transition']].map(([v,t])=>el('option',{value:v,text:t})));
+    topic.value=W.draft.topic;topic.onchange=()=>W.draft.topic=topic.value;
+    const country=el('input',{value:'Rwanda',maxlength:80});
+    const cards=el('div',{class:'wf-choices'},...ENCODERS.map(e=>el('label',{class:'wf-choice'+(W.draft.encoder===e.id?' on':'')},
+      el('input',{type:'radio',name:'encoder',value:e.id,checked:W.draft.encoder===e.id?'':undefined,onchange:()=>{W.draft.encoder=e.id;render();}}),
+      el('b',{text:e.name}),el('small',{text:e.text}))));
+    return [field('Research question',q),el('div',{class:'wf-row'},field('Topic (word lists)',topic),field('Country',country)),
+      el('div',{class:'wf-label',text:'Who reads the notes (fixed for this analysis)'}),cards,
+      el('div',{class:'wf-actions'},runBtn('Start the analysis',()=>act(async()=>{
+        if(q.value.trim().length<8)throw Error('Write a research question of at least 8 characters.');
+        const j=await post(J(),{question:q.value.trim(),country:country.value.trim()||'Rwanda',topic:W.draft.topic,encoder:W.draft.encoder});
+        await load(j.journey_id);W.step='evidence';W.list=(await api(J())).journeys||[];},'Analysis started. Add your evidence next.')))];
+  },
+  evidence(){
+    const j=W.journey;const list=el('div',{class:'wf-notes'},...j.records.map(r=>noteRow(r)));
+    const locked=done('encoding');
+    return [el('div',{class:'wf-sub',text:`${j.records.length} note(s) in this analysis`}),list,
+      locked?el('p',{class:'muted',text:'Evidence is frozen once encoding has run.'}):el('div',{class:'wf-add'},
+        addPaste(),addSample(),addRecording())];
+  },
+  review(){
+    const j=W.journey;if(!j.records.length)return [el('p',{class:'muted',text:'Add evidence first.'})];
+    const frozen=done('encoding');const dec={};const reasons={};
+    const rows=j.records.map(r=>{const g=r.gate||{};const flags=[...(g.pii_flags||[]),...(g.sensitive_flags||[]),...(g.injection_flags||[])];
+      const choice=el('select',{disabled:frozen?'':undefined},el('option',{value:'',text:'Decide…'}),el('option',{value:'accept',text:'Accept'}),el('option',{value:'reject',text:'Reject'}));
+      choice.value=r.review?.decision||(g.gate==='eligible'?'accept':'');dec[r.record_id]=choice;
+      const reason=el('input',{placeholder:flags.length?'Reason for accepting a flagged note (required)':'Reason (optional)',value:r.review?.reason||'',disabled:frozen?'':undefined});reasons[r.record_id]=reason;
+      return el('div',{class:'wf-review-row'},el('span',{class:'wf-gate '+(g.gate||'')},g.gate==='eligible'?'Eligible':g.gate==='blocked'?'Blocked':'Look first'),
+        el('div',{class:'wf-review-text'},el('b',{text:`${r.admin_unit} · ${r.source_name} · ${r.period}`}),el('p',{text:r.excerpt+(r.excerpt.length>=160?'…':'')}),
+          flags.length?el('small',{class:'warn',text:'Flags: '+flags.join(', ')}):null,(g.blockers||[]).length?el('small',{class:'bad',text:'Blocked: '+g.blockers.join('; ')}):null),
+        el('div',{class:'wf-review-decide'},choice,reason));});
+    const approval=el('input',{placeholder:'Your approval in your own words, e.g. "I reviewed each note and accept these."'});
+    return [...rows,frozen?el('p',{class:'muted',text:'Decisions are frozen once encoding has run.'}):el('div',{class:'wf-actions'},approval,
+      runBtn('Save my decisions',()=>act(async()=>{
+        const decisions=Object.entries(dec).filter(([,c])=>c.value).map(([id,c])=>({record_id:id,decision:c.value,reason:reasons[id].value.trim()||null}));
+        if(!decisions.length)throw Error('Choose accept or reject for at least one note.');
+        if(approval.value.trim().length<2)throw Error('Write your approval statement.');
+        await post(J(j.journey_id)+'/review',{decisions,approval_statement:approval.value.trim()});await refresh();},'Decisions saved. Only accepted notes go on to encoding.')))];
+  },
+  encoding(){
+    const j=W.journey;const enc=out('encoding');const e=ENCODERS.find(x=>x.id===j.encoder);
+    const parts=[el('div',{class:'wf-facts'},fact('Reader',e.name),fact('Accepted notes',String(j.records.filter(r=>r.review?.decision==='accept').length)))];
+    if(!enc&&['human','human_ai'].includes(j.encoder))parts.push(...humanForm());
+    if(!enc)parts.push(el('div',{class:'wf-actions'},runBtn('Run encoding',()=>stage('encoding'))));
+    if(enc){
+      parts.push(el('div',{class:'wf-facts'},fact('Mean trust',enc.mean.trust?.toFixed(2)),fact('Mean barrier',enc.mean.barrier?.toFixed(2)),fact('Top themes',(enc.themes||[]).map(t=>(typeof t==='string'?t:t[0]).replace(/_/g,' ')).join(', ')||'—')),
+        el('p',{class:'muted',text:enc.method}),compareTable(enc),story('encoding'),details(enc));
+    }
+    return parts;
+  },
+  model(){
+    const parts=[];
+    const c=out('compartmental'),a=out('agents');
+    parts.push(el('div',{class:'wf-substep'},el('h3',{text:'1 · Population and household models'}),
+      c?el('div',{},el('div',{class:'wf-facts'},fact('Population model, final adoption',pct(c.trajectory?.at(-1)?.adoption)),a?fact('Household network, final adoption',pct(a.trajectory?.at(-1)?.adoption)):null),curve(c.trajectory),story('compartmental'),a?story('agents'):null)
+       :el('div',{class:'wf-actions'},runBtn('Run both models',()=>act(async()=>{await post(J(W.journey.journey_id)+'/stages/compartmental',{});await post(J(W.journey.journey_id)+'/stages/agents',{});await refresh();})))));
+    if(c&&!a)parts.push(el('div',{class:'wf-actions'},runBtn('Run the household model',()=>stage('agents'))));
+    const d=out('digital');
+    if(c){const obs=el('input',{type:'number',min:0,max:1,step:0.01,placeholder:'e.g. 0.35'}),ts=el('input',{type:'number',min:-1,max:1,step:0.01,value:'0'}),bs=el('input',{type:'number',min:-1,max:1,step:0.01,value:'0'}),ap=el('input',{placeholder:'e.g. "These are the adoption figures from our March visit."'});
+      parts.push(el('div',{class:'wf-substep'},el('h3',{text:'2 · Digital twin: your field observations'}),
+        d?el('div',{},el('div',{class:'wf-facts'},fact('Observed adoption',pct(d.feedback?.observed_adoption)),fact('Twin, final adoption',pct(d.trajectory?.at(-1)?.adoption))),curve(d.trajectory,'var(--ok)'),story('digital'))
+         :el('div',{},el('div',{class:'wf-row'},field('Observed adoption (0–1)',obs),field('Trust shift you saw (−1 to 1)',ts),field('Barrier shift you saw (−1 to 1)',bs)),field('Your approval',ap),
+           el('div',{class:'wf-actions'},runBtn('Run the digital twin',()=>{if(obs.value===''){W.error='Enter the adoption you observed: the twin has no defaults.';render();return;}
+             stage('digital',{observed_adoption:+obs.value,trust_shift:+ts.value,barrier_shift:+bs.value,approval_statement:ap.value.trim()||'Field observations entered in the workflow.'});})))));}
+    if(d)parts.push(el('div',{class:'wf-substep'},el('h3',{text:'3 · Bayesian update and action ranking'}),
+      done('bayes')?story('bayes'):el('div',{class:'wf-actions'},runBtn('Run the Bayesian update',()=>stage('bayes'))),
+      done('bayes')?(done('rl')?story('rl'):el('div',{class:'wf-actions'},runBtn('Rank the actions',()=>stage('rl')))):null));
+    return parts;
+  },
+  sandbox(){
+    const s=W.sandbox;
+    const parts=[el('div',{class:'wf-actions'},runBtn(s?'Run again':'Run the "no stoves" scenario',()=>act(async()=>{
+      W.sandbox=await post('/engine/sandbox/counterfactual',{journey_id:W.journey.journey_id,scenario:'no_stoves',workspace_id:ws()});})))];
+    if(s){const pts=v=>typeof v==='number'?(v*100).toFixed(1)+' points':'—';
+      parts.push(el('div',{class:'callout warn'},icon('alert'),el('span',{text:s.banner})),
+        el('div',{class:'wf-facts'},fact('With stoves (as observed)',pct(s.baseline?.final?.adoption)),fact('Without stoves',pct(s.counterfactual?.final?.adoption)),fact('Difference',pts(s.difference?.final_adoption))),
+        el('div',{class:'wf-legend'},el('span',{class:'k a'},'With stoves'),el('span',{class:'k b'},'Without stoves')),
+        overlay(s.baseline?.trajectory,s.counterfactual?.trajectory),
+        el('p',{text:s.summary}),el('h3',{text:'Messages to test first'}),
+        el('div',{class:'wf-drafts'},...(s.prebunks||[]).slice(0,3).map(m=>el('div',{class:'wf-draft'},el('h4',{text:`${m.rank}. Pre-bunk: ${m.target}`}),el('p',{text:m.text}),el('small',{class:'muted',text:`Messenger: ${m.messenger} · evidence: "${m.evidence_excerpt}"`})))),
+        el('h3',{text:'Counter-narratives'}),
+        el('div',{class:'wf-drafts'},...(s.counter_narratives||[]).slice(0,3).map(m=>el('div',{class:'wf-draft'},el('h4',{text:`${m.rank}. ${m.target}`}),el('p',{text:[m.acknowledge,m.correction,m.alternative_explanation,m.call_to_action].filter(Boolean).join(' ')})))),
+        el('h3',{text:'Assumptions you can question'}),el('table',{class:'wf-table'},el('thead',{},el('tr',{},el('th',{text:'Assumption'}),el('th',{text:'Change'}),el('th',{text:'Why'}))),
+          el('tbody',{},...(s.assumptions||[]).map(x=>el('tr',{},el('td',{text:x.name.replace(/_/g,' ')}),el('td',{text:`${x.parameter} ${x.operation} ${x.value}`}),el('td',{text:x.rationale}))))),details(s));}
+    return parts;
+  },
+  counter(){
+    const parts=[];
+    if(!done('compartmental')||!done('agents'))return [el('p',{class:'muted',text:'Run the population and household models (step 5) first: the counter-narrative lab reads them.'})];
+    parts.push(el('div',{class:'wf-substep'},el('h3',{text:'1 · Knowledge graph'}),done('graph')?story('graph'):el('div',{class:'wf-actions'},runBtn('Build the knowledge graph',()=>stage('graph')))));
+    const ino=out('inoculation');
+    parts.push(el('div',{class:'wf-substep'},el('h3',{text:'2 · Inoculation lab: draft counter-narratives'}),
+      ino?el('div',{},story('inoculation'),drafts(ino),details(ino)):el('div',{class:'wf-actions'},runBtn('Draft counter-narratives',()=>stage('inoculation')))));
+    return parts;
+  },
+  report(){
+    const j=W.journey;const parts=[];
+    if(done('policy'))parts.push(story('policy'),details(out('policy'),'Policy draft (full)'));
+    else{const ap=el('input',{placeholder:'e.g. "I approve this draft for internal review."'});
+      parts.push(field('Your approval of the policy draft',ap),el('div',{class:'wf-actions'},runBtn('Assemble the policy draft',()=>{if(ap.value.trim().length<2){W.error='Write your approval in your own words.';render();return;}stage('policy',{approval_statement:ap.value.trim()});})));}
+    parts.push(el('div',{class:'wf-substep'},el('h3',{text:'Repeat this analysis'}),
+      el('p',{class:'muted',text:'The recipe holds the notes, your decisions and scores, and every step\'s settings. Anyone with NDIM can load it with "Repeat from a recipe" (top right) and check they get the same numbers.'}),
+      el('div',{class:'wf-actions'},el('button',{type:'button',class:'btn primary',onclick:()=>act(async()=>{
+        const r=await api(J(j.journey_id)+'/recipe');const a=el('a',{href:URL.createObjectURL(new Blob([JSON.stringify(r,null,1)],{type:'application/json'})),download:`ndim-recipe-${j.journey_id.slice(0,8)}.json`});document.body.append(a);a.click();a.remove();},'Recipe downloaded. Keep it with the report.')},icon('down'),'Download the recipe'))));
+    if(W.replay)parts.push(replayResult());
+    return parts;
+  },
+};
+function fact(label,value){return el('div',{class:'wf-fact'},el('small',{text:label}),el('b',{text:value??'—'}));}
+function field(label,input){return el('label',{class:'wf-field'},el('span',{text:label}),input);}
+function noteRow(r){return el('div',{class:'wf-note'},el('b',{text:`${r.admin_unit} · ${r.source_name} · ${r.period} · ${r.consent.replace('_',' ')}`}),el('p',{text:r.excerpt+(r.excerpt.length>=160?'…':'')}));}
+function addPaste(){
+  const text=el('textarea',{rows:4,placeholder:'Paste one field note or interview excerpt'}),place=el('input',{placeholder:'Place, e.g. Kicukiro / Niboye'}),src=el('input',{placeholder:'Source, e.g. Interview 12'}),period=el('input',{placeholder:'Period, e.g. 2026-Q4'});
+  const consent=el('select',{},el('option',{value:'synthetic',text:'Synthetic teaching example'}),el('option',{value:'research_use',text:'Research use confirmed'}),el('option',{value:'unconfirmed',text:'Permission not yet confirmed'}));
+  return el('details',{class:'wf-adder',open:''},el('summary',{},icon('paste'),'Paste a note'),text,el('div',{class:'wf-row'},place,src,period,consent),
+    el('div',{class:'wf-actions'},runBtn('Add this note',()=>act(async()=>{
+      if(!text.value.trim()||!place.value.trim()||!src.value.trim()||!period.value.trim())throw Error('Fill in the note, place, source and period.');
+      await post(J(W.journey.journey_id)+'/evidence',{records:[{text:text.value.trim(),admin_unit:place.value.trim(),source_name:src.value.trim(),period:period.value.trim(),consent:consent.value}]});await refresh();},'Note added and checked.'),false)));
+}
+function addSample(){
+  const pick=el('select',{},el('option',{value:'',text:'Loading samples…'}));
+  api('/engine/samples').then(c=>{W.samples=c.datasets||c.samples||c;pick.replaceChildren(...W.samples.map((d,i)=>el('option',{value:i,text:`${d.title||d.name} (${d.records.length} notes)`})));}).catch(()=>{});
+  return el('details',{class:'wf-adder'},el('summary',{},icon('file'),'Use a sample dataset (synthetic)'),pick,
+    el('div',{class:'wf-actions'},runBtn('Add the sample notes',()=>act(async()=>{const d=W.samples?.[+pick.value];if(!d)throw Error('Choose a sample.');
+      await post(J(W.journey.journey_id)+'/evidence',{records:d.records});await refresh();},'Sample notes added and checked.'),false)));
+}
+function addRecording(){
+  const file=el('input',{type:'file',accept:'audio/*,.mp3,.m4a,.wav,.ogg,.webm,.flac'}),lang=el('select',{},el('option',{value:'rw',text:'Kinyarwanda'}),el('option',{value:'en',text:'English'}),el('option',{value:'fr',text:'French'}));
+  const draft=el('textarea',{rows:5,placeholder:'The draft transcript appears here. Correct it while listening.'}),tr=el('textarea',{rows:4,placeholder:'English translation (needed for non-English notes)'}),checker=el('input',{placeholder:'Who checked the translation'});
+  const place=el('input',{placeholder:'Place'}),src=el('input',{placeholder:'Source, e.g. Interview 12'}),period=el('input',{placeholder:'Period'});
+  const consent=el('select',{},el('option',{value:'synthetic',text:'Synthetic teaching example'}),el('option',{value:'research_use',text:'Research use confirmed'}),el('option',{value:'unconfirmed',text:'Permission not yet confirmed'}));
+  const player=el('audio',{controls:'',hidden:''});
+  file.onchange=()=>{if(file.files[0]){player.src=URL.createObjectURL(file.files[0]);player.hidden=false;}};
+  return el('details',{class:'wf-adder'},el('summary',{},icon('clip'),'Add an interview recording'),
+    el('p',{class:'muted',text:'The recording is transcribed on the server and deleted straight away; only the text you correct is kept.'}),
+    el('div',{class:'wf-row'},file,lang),player,
+    el('div',{class:'wf-actions'},runBtn('Make a draft transcript',()=>act(async()=>{
+      if(!file.files[0])throw Error('Choose a recording.');const fd=new FormData();fd.append('file',file.files[0]);fd.append('language',lang.value);fd.append('send_confirmed','true');
+      const h=headers();delete h['Content-Type'];h['X-NDIM-Access-Token']=state.token;const r=await fetch(apiBase+'/engine/transcribe',{method:'POST',headers:h,body:fd});
+      if(!r.ok)throw Error(await errorText(r));const d=await r.json();draft.value=d.text||d.transcript||'';},'Draft ready. Correct it before adding.'),false),
+      runBtn('Translate to English',()=>act(async()=>{if(!draft.value.trim())throw Error('Make or type the transcript first.');
+        const d=await post('/engine/transcribe/translate',{text:draft.value.trim(),source_language:lang.value==='en'?'other':lang.value,consent:consent.value,topic:W.journey.topic});tr.value=d.translation||'';},'Draft translation ready. A person must check it.'),false)),
+    draft,tr,checker,el('div',{class:'wf-row'},place,src,period,consent),
+    el('div',{class:'wf-actions'},runBtn('Add as a note',()=>act(async()=>{
+      if(!draft.value.trim()||!place.value.trim()||!src.value.trim()||!period.value.trim())throw Error('Fill in the transcript, place, source and period.');
+      const rec={text:draft.value.trim(),admin_unit:place.value.trim(),source_name:src.value.trim(),period:period.value.trim(),consent:consent.value,source_type:'interview',language:lang.value};
+      if(lang.value!=='en'){if(!tr.value.trim()||!checker.value.trim())throw Error('A non-English note needs its English translation and the name of who checked it.');rec.translation_en=tr.value.trim();rec.translation_checked_by=checker.value.trim();}
+      await post(J(W.journey.journey_id)+'/evidence',{records:[rec]});await refresh();},'Recording added as a note.'))));
+}
+function humanForm(){
+  const accepted=W.journey.records.filter(r=>r.review?.decision==='accept');
+  const coder=el('input',{placeholder:'Your name or initials',value:W.coder||state.me?.name||''});coder.oninput=()=>W.coder=coder.value;
+  const rows=accepted.map(r=>{const c=W.codes[r.record_id]||(W.codes[r.record_id]={trust:0.5,barrier:0.33,themes:'',note:''});
+    const slider=(key,label)=>{const o=el('output',{text:c[key].toFixed(2)});const s=el('input',{type:'range',min:0,max:1,step:0.01,value:c[key],oninput:e=>{c[key]=+e.target.value;o.textContent=c[key].toFixed(2);}});return el('label',{class:'wf-slider'},el('span',{},label,' ',o),s);};
+    const themes=el('input',{placeholder:'Themes, comma separated (e.g. affordability, safety)',value:c.themes,oninput:e=>c.themes=e.target.value});
+    return el('div',{class:'wf-code'},el('b',{text:`${r.admin_unit} · ${r.source_name}`}),el('p',{text:r.excerpt+(r.excerpt.length>=160?'…':'')}),
+      el('div',{class:'wf-row'},slider('trust','Trust'),slider('barrier','Barrier')),themes);});
+  return [el('h3',{text:'Your scores'}),el('p',{class:'muted',text:'Trust: 0 = no trust in the stove, programme or messenger; 1 = full trust. Barrier: 0 = nothing stands in the way; 1 = adoption is blocked. 0.5 / 0.33 is "says nothing either way".'}),
+    field('Coder',coder),...rows,el('div',{class:'wf-actions'},runBtn('Save my scores',()=>act(async()=>{
+      if((W.coder||coder.value).trim().length<2)throw Error('Enter your name or initials as the coder.');
+      await post(J(W.journey.journey_id)+'/human-codes',{coder:(W.coder||coder.value).trim(),codes:accepted.map(r=>({record_id:r.record_id,trust:W.codes[r.record_id].trust,barrier:W.codes[r.record_id].barrier,themes:W.codes[r.record_id].themes.split(',').map(t=>t.trim()).filter(Boolean)}))});
+      await refresh();},'Scores saved. Now run encoding.'),false))];
+}
+function overlay(a,b){
+  if(!a?.length||!b?.length)return null;const w=520,h=120,n=Math.max(a.length,b.length)-1;
+  const line=(t,c,dash)=>`<polyline points="${t.map((p,i)=>`${(i/n*w).toFixed(1)},${(h-(p.adoption||0)*h).toFixed(1)}`).join(' ')}" fill="none" stroke="${c}" stroke-width="2.5" ${dash?'stroke-dasharray="6 5"':''}/>`;
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox',`0 0 ${w} ${h}`);svg.setAttribute('class','wf-curve');svg.setAttribute('preserveAspectRatio','none');
+  svg.innerHTML=line(a,'var(--accent)')+line(b,'var(--muted)',true);return svg;
+}
+function compareTable(enc){
+  const h=enc.human,c=enc.claude;if(!h&&!(c&&c.comparison?.length))return null;
+  const rows=h?h.comparison:c.comparison;const cols=h?['human',h.machine,'used']:['keyword','claude'];
+  const t=el('table',{class:'wf-table'},el('thead',{},el('tr',{},el('th',{text:'Note'}),...cols.map(k=>el('th',{text:k==='used'?'Used by models':k[0].toUpperCase()+k.slice(1)})))),
+    el('tbody',{},...rows.map(r=>el('tr',{},el('td',{text:r.admin_unit||'note'}),...cols.map(k=>el('td',{text:r[k]?`trust ${(+r[k].trust).toFixed(2)} · barrier ${(+r[k].barrier).toFixed(2)}`:'—'}))))));
+  return el('div',{},h?.agreement?el('div',{class:'wf-facts'},fact('Trust gap (human vs '+h.machine+')',h.agreement.trust_mean_gap.toFixed(2)),fact('Barrier gap',h.agreement.barrier_mean_gap.toFixed(2))):null,
+    h?.agreement?el('p',{class:'muted',text:h.agreement.reading}):null,t);
+}
+function drafts(ino){
+  const label={prebunk:'Pre-bunk',refutation:'Refutation',counter_feed:'Counter-message'};
+  return el('div',{class:'wf-drafts'},...(ino.drafts||[]).map(d=>el('div',{class:'wf-draft'},el('h4',{text:`${label[d.type]||d.type}: ${d.title}`}),el('p',{text:d.text}))),
+    el('p',{class:'wf-limits',text:'Drafts for human review and editing. NDIM never posts, never targets named people, and counter-messages must be truthful and cite evidence.'}));
+}
+async function replayFile(f){
+  if(!f)return;await act(async()=>{const recipe=JSON.parse(await f.text());W.replay=await post('/engine/journeys/replay',{recipe,workspace_id:ws()});
+    await load(W.replay.journey_id);W.step='report';W.list=(await api(J())).journeys||[];},'Recipe repeated as a new analysis. The comparison is below.');
+}
+function replayResult(){
+  const r=W.replay;return el('div',{class:'wf-substep'},el('h3',{text:r.all_same?'Repeat matches the original':'Repeat differs from the original'}),
+    el('p',{class:'muted',text:`Repeatable: ${r.repeatable||'—'}.${r.code_changed?' NDIM\'s code has changed since the original ran, which can explain differences.':''}`}),
+    el('table',{class:'wf-table'},el('thead',{},el('tr',{},el('th',{text:'Number'}),el('th',{text:'Original'}),el('th',{text:'Repeat'}),el('th',{text:'Same?'}))),
+      el('tbody',{},...r.comparison.map(x=>el('tr',{},el('td',{text:x.item}),el('td',{text:String(x.original??'—')}),el('td',{text:String(x.repeat??'—')}),el('td',{text:x.same?'✓ same':'✗ differs'}))))));
+}
+// ---------- wiring ----------
+$('view-chat').onclick=()=>show(false);
+$('view-workflow').onclick=()=>show(true);
+$('new-chat').addEventListener('click',()=>show(false));
+$('threads').addEventListener('click',()=>{if(document.body.dataset.view==='workflow')show(false);});
+if(new URLSearchParams(location.search).get('view')==='workflow')setTimeout(()=>show(true),600);
+})();
