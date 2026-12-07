@@ -86,6 +86,11 @@ async function act(fn,okMsg){
   W.busy=false;render();
 }
 
+// In-form actions (draft a transcript or translation) must not redraw the page, or what was typed is lost.
+async function local(statusEl,fn,okMsg){
+  statusEl.className='wf-status';statusEl.textContent='Working…';
+  try{await fn();statusEl.textContent=okMsg||'Done.';statusEl.classList.add('ok');}catch(err){statusEl.textContent=err.message;statusEl.classList.add('bad');}
+}
 function render(){
   const root=$('workflow');root.replaceChildren();
   const head=el('div',{class:'wf-head'},
@@ -269,9 +274,10 @@ function noteForm(init={},submit,cancel,submitLabel){
   const place=el('input',{placeholder:'Place, e.g. Kicukiro / Niboye',value:init.admin_unit||''}),src=el('input',{placeholder:'Source, e.g. Interview 12',value:init.source_name||''}),period=el('input',{placeholder:'Period, e.g. 2026-Q4',value:init.period||''});
   const type=el('select',{},...[['interview','Interview'],['field_note','Field note'],['focus_group','Focus group'],['survey_open_text','Survey answer'],['citizen_report','Citizen report'],['document','Document']].map(([v,t])=>el('option',{value:v,text:t})));type.value=init.source_type||'field_note';
   const consent=el('select',{},el('option',{value:'synthetic',text:'Synthetic teaching example'}),el('option',{value:'research_use',text:'Research use confirmed'}),el('option',{value:'unconfirmed',text:'Permission not yet confirmed'}));consent.value=init.consent||'synthetic';
+  const trStatus=el('span',{class:'wf-status'});
   const trBox=el('div',{class:'wf-trans-box'},el('div',{class:'wf-row'},el('span',{class:'wf-sub',text:'English translation'}),
-      el('button',{type:'button',class:'btn ghost',onclick:()=>act(async()=>{if(!text.value.trim())throw Error('Write or paste the transcript first.');
-        const d=await post('/engine/transcribe/translate',{text:text.value.trim(),source_language:lang.value,consent:consent.value,topic:W.journey.topic});tr.value=d.translation||'';},'Draft translation ready. Read it against the original and correct it.')},icon('spark'),'Draft a translation')),tr,checker);
+      el('button',{type:'button',class:'btn ghost',onclick:()=>local(trStatus,async()=>{if(!text.value.trim())throw Error('Write or paste the transcript first.');
+        const d=await post('/engine/transcribe/translate',{text:text.value.trim(),source_language:lang.value,consent:consent.value,topic:W.journey.topic});tr.value=d.translation||'';},'Draft translation ready. Read it against the original and correct it.')},icon('spark'),'Draft a translation'),trStatus),tr,checker);
   const sync=()=>{trBox.hidden=lang.value==='en';};lang.onchange=sync;sync();
   return el('div',{class:'wf-noteform'},el('div',{class:'wf-row'},field('Language of the note',lang),field('Kind',type),field('Permission',consent)),field('Note / transcript (edit freely)',text),trBox,
     el('div',{class:'wf-row'},place,src,period),
@@ -288,8 +294,9 @@ function noteEditor(r){
     noteForm(full,rec=>api(J(W.journey.journey_id)+'/records/'+r.record_id,{method:'PUT',body:JSON.stringify(rec)}).then(()=>{W.editing=null;}),()=>{W.editing=null;render();},'Save changes'))).catch(err=>{box.replaceChildren(el('p',{class:'bad',text:err.message}));});
   return box;
 }
+function keepOpen(name){return {...(W.open===name?{open:''}:{}),ontoggle:e=>{if(e.target.open)W.open=name;else if(W.open===name)W.open=null;}};}
 function addTranscript(){
-  return el('details',{class:'wf-adder'},el('summary',{},icon('paste'),'Paste a note or transcript (English, Kinyarwanda or French)'),
+  return el('details',{class:'wf-adder',...keepOpen('transcript')},el('summary',{},icon('paste'),'Paste a note or transcript (English, Kinyarwanda or French)'),
     noteForm({source_type:'interview'},rec=>post(J(W.journey.journey_id)+'/evidence',{records:[rec]}),null,'Add this note'));
 }
 function frozenNote(){
@@ -350,7 +357,7 @@ function addCsv(){
           el('td',{text:p.rec.text.slice(0,90)+(p.rec.text.length>90?'…':'')}),el('td',{class:p.problems.length?'bad':'',text:p.problems.join('; ')||'✓'}))))));};
   for(const x of [file,place,period,source,consent])x.addEventListener('change',read);
   const progress=el('span',{class:'wf-sub'});
-  return el('details',{class:'wf-adder',open:''},el('summary',{},icon('file'),'Upload a CSV (bulk, 10 at a time)'),
+  return el('details',{class:'wf-adder',...keepOpen('csv')},el('summary',{},icon('file'),'Upload a CSV (bulk, 10 at a time)'),
     el('p',{class:'muted',text:'One note per row. Columns: text (required), place, source, period, consent, language, translation_en, translation_checked_by. Missing place, period or permission use the defaults below.'}),
     el('div',{class:'wf-row'},file,el('button',{type:'button',class:'btn ghost',onclick:downloadTemplate},icon('down'),'CSV template')),
     el('div',{class:'wf-row'},place,period,source,consent),preview,
@@ -365,7 +372,7 @@ function addCsv(){
 function addSample(){
   const pick=el('select',{},el('option',{value:'',text:'Loading samples…'}));
   api('/engine/samples').then(c=>{W.samples=c.datasets||c.samples||c;pick.replaceChildren(...W.samples.map((d,i)=>el('option',{value:i,text:`${d.title||d.name} (${d.records.length} notes)`})));}).catch(()=>{});
-  return el('details',{class:'wf-adder'},el('summary',{},icon('file'),'Use a sample dataset (synthetic)'),pick,
+  return el('details',{class:'wf-adder',...keepOpen('sample')},el('summary',{},icon('file'),'Use a sample dataset (synthetic)'),pick,
     el('div',{class:'wf-actions'},runBtn('Add the sample notes',()=>act(async()=>{const d=W.samples?.[+pick.value];if(!d)throw Error('Choose a sample.');
       await post(J(W.journey.journey_id)+'/evidence',{records:d.records});await refresh();},'Sample notes added and checked.'),false)));
 }
@@ -374,17 +381,17 @@ function addRecording(){
   const draft=el('textarea',{rows:5,placeholder:'The draft transcript appears here. Correct it while listening.'}),tr=el('textarea',{rows:4,placeholder:'English translation (needed for non-English notes)'}),checker=el('input',{placeholder:'Who checked the translation'});
   const place=el('input',{placeholder:'Place'}),src=el('input',{placeholder:'Source, e.g. Interview 12'}),period=el('input',{placeholder:'Period'});
   const consent=el('select',{},el('option',{value:'synthetic',text:'Synthetic teaching example'}),el('option',{value:'research_use',text:'Research use confirmed'}),el('option',{value:'unconfirmed',text:'Permission not yet confirmed'}));
-  const player=el('audio',{controls:'',hidden:''});
+  const player=el('audio',{controls:'',hidden:''});const recStatus=el('span',{class:'wf-status'});
   file.onchange=()=>{if(file.files[0]){player.src=URL.createObjectURL(file.files[0]);player.hidden=false;}};
-  return el('details',{class:'wf-adder'},el('summary',{},icon('clip'),'Add an interview recording'),
+  return el('details',{class:'wf-adder',...keepOpen('recording')},el('summary',{},icon('clip'),'Add an interview recording'),
     el('p',{class:'muted',text:'The recording is transcribed on the server and deleted straight away; only the text you correct is kept.'}),
     el('div',{class:'wf-row'},file,lang),player,
-    el('div',{class:'wf-actions'},runBtn('Make a draft transcript',()=>act(async()=>{
+    el('div',{class:'wf-actions'},runBtn('Make a draft transcript',()=>local(recStatus,async()=>{
       if(!file.files[0])throw Error('Choose a recording.');const fd=new FormData();fd.append('file',file.files[0]);fd.append('language',lang.value);fd.append('send_confirmed','true');
       const h=headers();delete h['Content-Type'];h['X-NDIM-Access-Token']=state.token;const r=await fetch(apiBase+'/engine/transcribe',{method:'POST',headers:h,body:fd});
-      if(!r.ok)throw Error(await errorText(r));const d=await r.json();draft.value=d.text||d.transcript||'';},'Draft ready. Correct it before adding.'),false),
-      runBtn('Translate to English',()=>act(async()=>{if(!draft.value.trim())throw Error('Make or type the transcript first.');
-        const d=await post('/engine/transcribe/translate',{text:draft.value.trim(),source_language:lang.value==='en'?'other':lang.value,consent:consent.value,topic:W.journey.topic});tr.value=d.translation||'';},'Draft translation ready. A person must check it.'),false)),
+      if(!r.ok)throw Error(await errorText(r));const d=await r.json();draft.value=d.text||d.transcript||'';},'Draft ready. Correct it while listening.'),false),
+      runBtn('Translate to English',()=>local(recStatus,async()=>{if(!draft.value.trim())throw Error('Make or type the transcript first.');
+        const d=await post('/engine/transcribe/translate',{text:draft.value.trim(),source_language:lang.value==='en'?'other':lang.value,consent:consent.value,topic:W.journey.topic});tr.value=d.translation||'';},'Draft translation ready. A person must check it.'),false),recStatus),
     draft,tr,checker,el('div',{class:'wf-row'},place,src,period,consent),
     el('div',{class:'wf-actions'},runBtn('Add as a note',()=>act(async()=>{
       if(!draft.value.trim()||!place.value.trim()||!src.value.trim()||!period.value.trim())throw Error('Fill in the transcript, place, source and period.');
