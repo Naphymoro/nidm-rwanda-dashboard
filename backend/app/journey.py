@@ -939,6 +939,14 @@ def delete_journey(workspace: str, journey_id: str, reason: str | None = None):
     path(workspace, journey_id).unlink(missing_ok=True)
     # The narrative coding beside it (narrative_lab) quotes the records' words: it goes with the journey.
     path(workspace, journey_id).with_suffix('.narratives.json').unlink(missing_ok=True)
+    # Saved sandbox runs (journey_workflow.save_run) quote the coding too: they go with it.
+    runs = folder(workspace).parent / 'sandbox-runs'
+    for run_file in (runs.glob('*.json') if runs.exists() else []):
+        try:
+            if json.loads(run_file.read_text(encoding='utf-8')).get('journey_id') == journey_id:
+                run_file.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            continue
     audit_deletion(workspace, {'type': 'journey_deleted', 'journey_id': journey_id, 'records': len(journey['records']),
                                'content_sha256': [record['content_sha256'] for record in journey['records']],
                                'reason': (reason or '')[:400] or None})
