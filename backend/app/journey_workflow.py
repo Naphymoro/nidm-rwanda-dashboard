@@ -202,3 +202,80 @@ def replay(req: Replay):
             for key in sorted(set(before) | set(now))]
     return {'journey_id': jid, 'comparison': rows, 'all_same': bool(rows) and all(row['same'] for row in rows),
             'repeatable': r.get('repeatable'), 'code_changed': r.get('code_version') != (journey['events'][0].get('code_version'))}
+
+
+# ---------------------------------------------------------------- editing before encoding (going back a step)
+class JourneyEdit(BaseModel):
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    title: str | None = Field(default=None, min_length=2, max_length=120)
+    question: str | None = Field(default=None, min_length=8, max_length=1000)
+    country: str | None = Field(default=None, min_length=2, max_length=80)
+    topic: Literal['clean_cooking', 'vaccines', 'ai_education', 'just_transition'] | None = None
+    encoder: Literal['keyword', 'claude', 'human', 'human_ai'] | None = None
+
+
+@router.patch('/workspaces/{workspace}/journeys/{journey_id}')
+def edit_journey(workspace: str, journey_id: str, req: JourneyEdit):
+    """The title can change any time; the question, country, topic and reader only before encoding (they shape it)."""
+    journey = J.load(workspace, journey_id)
+    changes = req.model_dump(exclude_none=True)
+    frozen = 'encoding' in journey['stages']
+    late = [k for k in changes if k != 'title' and changes[k] != journey.get(k)]
+    if frozen and late:
+        raise HTTPException(409, f'{", ".join(late)} cannot change once encoding has run: make an editable copy instead.')
+    before = {k: journey.get(k) for k in changes}
+    journey.update(changes)
+    if 'encoder' in changes and changes['encoder'] not in HUMAN_ENCODERS:
+        journey.pop('human_codes', None)
+    J.log(journey, 'edited', 'Analysis settings edited', before=before, after=changes)
+    J.save(journey)
+    return J.public(journey)
+
+
+@router.get('/workspaces/{workspace}/journeys/{journey_id}/records/{record_id}')
+def get_record(workspace: str, journey_id: str, record_id: str):
+    journey = J.load(workspace, journey_id)
+    record = next((r for r in journey['records'] if r['record_id'] == record_id), None)
+    if not record:
+        raise HTTPException(404, 'Note not found')
+    return {key: record.get(key) for key in ('record_id', *RECORD_FIELDS)}
+
+
+@router.put('/workspaces/{workspace}/journeys/{journey_id}/records/{record_id}')
+def edit_record(workspace: str, journey_id: str, record_id: str, item: J.EvidenceItem):
+    """Replaces a note before encoding. It is checked again at the gate, and its earlier decision and human scores are
+    cleared because the text they were made on has changed."""
+    journey = J.load(workspace, journey_id)
+    if 'encoding' in journey['stages']:
+        raise HTTPException(409, 'Notes are frozen once encoding has run: make an editable copy instead.')
+    if not J.hosted_real_data_allowed() and item.consent != 'synthetic':
+        raise HTTPException(422, 'This hosted engine accepts synthetic records only.')
+    record = next((r for r in journey['records'] if r['record_id'] == record_id), None)
+    if not record:
+        raise HTTPException(404, 'Note not found')
+    others = {' '.join(r['text'].lower().split()) for r in journey['records'] if r['record_id'] != record_id}
+    old_hash = record['content_sha256']
+    record.update({**item.model_dump(), 'content_sha256': J.hashlib.sha256(item.text.encode()).hexdigest(),
+                   'translation_sha256': J.hashlib.sha256(item.translation_en.encode()).hexdigest() if item.translation_en else None,
+                   'gate': J.scan(item, others), 'review': None, 'edited_at': store.now()})
+    (journey.get('human_codes') or {}).get('codes', {}).pop(record_id, None)
+    J.refresh_counts(journey)
+    journey['stages'].pop('repository', None)
+    J.log(journey, 'record_edited', 'Note edited before encoding; checked again, decision cleared', record_id=record_id,
+          before_sha256=old_hash, after_sha256=record['content_sha256'])
+    J.save(journey)
+    return J.public(journey)
+
+
+@router.post('/workspaces/{workspace}/journeys/{journey_id}/copy')
+def editable_copy(workspace: str, journey_id: str):
+    """A new journey with the same setup, notes, decisions and human scores but no computed stages, to edit and re-run."""
+    r = recipe(workspace, journey_id)
+    r['stages'], r['results'] = [], {}
+    r['title'] = ('Copy of ' + (r.get('title') or r['question']))[:115]
+    made = replay(Replay(recipe=r, workspace_id=workspace))
+    journey = J.load(workspace, made['journey_id'])
+    if r.get('title'):
+        journey['title'] = r['title']
+        J.save(journey)
+    return J.public(journey)

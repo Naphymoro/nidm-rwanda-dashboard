@@ -717,3 +717,12 @@ body[data-view=workflow] .panel{display:none!important}
 .wf-tip{margin:0;font-size:13px;color:var(--muted);background:var(--accent-soft);border-radius:10px;padding:8px 12px}
 .wf-csv-preview{display:grid;gap:8px;max-height:360px;overflow:auto}
 .wf-csv-preview td.bad{color:var(--bad)}
+.wf-note-head{display:flex;justify-content:space-between;gap:10px;align-items:flex-start}
+.wf-note-btns{display:flex;gap:4px;flex-shrink:0}.wf-note-btns .btn{padding:3px 10px;font-size:12.5px}
+.wf-note.editing{border-color:var(--accent);background:var(--bg)}
+.wf-trans{color:var(--muted);font-size:13px!important}
+.wf-noteform{display:grid;gap:10px}
+.wf-noteform textarea,.wf-noteform input,.wf-noteform select{border:1px solid var(--input);background:var(--bg);border-radius:10px;padding:8px 10px;font-size:14px;color:var(--ink);width:100%;min-width:0}
+.wf-trans-box{display:grid;gap:8px;border-left:3px solid var(--accent-soft);padding-left:12px}
+.wf-trans-box .wf-row{align-items:center}
+.wf-frozen{flex-wrap:wrap;align-items:center}.wf-frozen span{flex:1;min-width:240px}

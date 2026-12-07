@@ -137,8 +137,9 @@ function curve(traj,color='var(--accent)'){
 // ---------- step panels ----------
 const PANELS={
   setup(){
+    if(W.journey&&W.editSetup)return setupEditor();
     if(W.journey){const e=ENCODERS.find(x=>x.id===W.journey.encoder)||ENCODERS[0];
-      return [el('div',{class:'wf-facts'},fact('Project title',W.journey.title||'—'),fact('Question',W.journey.question),fact('Country',W.journey.country),fact('Topic',W.journey.topic.replace(/_/g,' ')),fact('Who reads the notes',e.name))];}
+      return [frozenNote(),el('div',{class:'wf-actions'},el('button',{type:'button',class:'btn',onclick:()=>{W.editSetup=true;render();}},icon('pencil'),done('encoding')?'Edit the title':'Edit the setup')),el('div',{class:'wf-facts'},fact('Project title',W.journey.title||'—'),fact('Question',W.journey.question),fact('Country',W.journey.country),fact('Topic',W.journey.topic.replace(/_/g,' ')),fact('Who reads the notes',e.name))];}
     const title=el('input',{placeholder:'Example: Cookstoves · Kicukiro · Dec 2026',maxlength:120});
     const q=el('textarea',{rows:2,placeholder:'Example: What makes households in Kicukiro trust or doubt improved cookstoves?',maxlength:1000});
     const topic=el('select',{},...[['clean_cooking','Clean cooking'],['vaccines','Vaccines'],['ai_education','AI in the classroom'],['just_transition','Just transition']].map(([v,t])=>el('option',{value:v,text:t})));
@@ -156,16 +157,15 @@ const PANELS={
         await load(j.journey_id);W.step='evidence';W.list=(await api(J())).journeys||[];},'Analysis started. Add your evidence next.')))];
   },
   evidence(){
-    const j=W.journey;const list=el('div',{class:'wf-notes'},...j.records.map(r=>noteRow(r)));
-    const locked=done('encoding');
-    return [el('div',{class:'wf-sub',text:`${j.records.length} note(s) in this analysis`}),list,
-      locked?el('p',{class:'muted',text:'Evidence is frozen once encoding has run.'}):el('div',{class:'wf-add'},
+    const j=W.journey;const locked=done('encoding');const list=el('div',{class:'wf-notes'},...j.records.map(r=>W.editing===r.record_id?noteEditor(r):noteRow(r,!locked)));
+    return [frozenNote(),el('div',{class:'wf-sub',text:`${j.records.length} note(s) in this analysis`}),list,
+      locked?null:el('div',{class:'wf-add'},
         el('p',{class:'wf-tip',text:'Tip: bring notes in 10 at a time. Check and decide each batch (next step) before adding the next, so problems are caught early and Claude reads small batches.'}),
-        addCsv(),addPaste(),addSample(),addRecording())];
+        addCsv(),addTranscript(),addSample(),addRecording())];
   },
   review(){
     const j=W.journey;if(!j.records.length)return [el('p',{class:'muted',text:'Add evidence first.'})];
-    const frozen=done('encoding');const dec={};const reasons={};
+    const frozen=done('encoding');const dec={};const reasons={};const fz=frozenNote();
     const rows=j.records.map(r=>{const g=r.gate||{};const flags=[...(g.pii_flags||[]),...(g.sensitive_flags||[]),...(g.injection_flags||[])];
       const choice=el('select',{disabled:frozen?'':undefined},el('option',{value:'',text:'Decide…'}),el('option',{value:'accept',text:'Accept'}),el('option',{value:'reject',text:'Reject'}));
       choice.value=r.review?.decision||(g.gate==='eligible'?'accept':'');dec[r.record_id]=choice;
@@ -175,7 +175,7 @@ const PANELS={
           flags.length?el('small',{class:'warn',text:'Flags: '+flags.join(', ')}):null,(g.blockers||[]).length?el('small',{class:'bad',text:'Blocked: '+g.blockers.join('; ')}):null),
         el('div',{class:'wf-review-decide'},choice,reason));});
     const approval=el('input',{placeholder:'Your approval in your own words, e.g. "I reviewed each note and accept these."'});
-    return [...rows,frozen?el('p',{class:'muted',text:'Decisions are frozen once encoding has run.'}):el('div',{class:'wf-actions'},approval,
+    return [fz,...rows,frozen?null:el('div',{class:'wf-actions'},approval,
       runBtn('Save my decisions',()=>act(async()=>{
         const decisions=Object.entries(dec).filter(([,c])=>c.value).map(([id,c])=>({record_id:id,decision:c.value,reason:reasons[id].value.trim()||null}));
         if(!decisions.length)throw Error('Choose accept or reject for at least one note.');
@@ -253,14 +253,62 @@ const PANELS={
 };
 function fact(label,value){return el('div',{class:'wf-fact'},el('small',{text:label}),el('b',{text:value??'—'}));}
 function field(label,input){return el('label',{class:'wf-field'},el('span',{text:label}),input);}
-function noteRow(r){return el('div',{class:'wf-note'},el('b',{text:`${r.admin_unit} · ${r.source_name} · ${r.period} · ${r.consent.replace('_',' ')}`}),el('p',{text:r.excerpt+(r.excerpt.length>=160?'…':'')}));}
-function addPaste(){
-  const text=el('textarea',{rows:4,placeholder:'Paste one field note or interview excerpt'}),place=el('input',{placeholder:'Place, e.g. Kicukiro / Niboye'}),src=el('input',{placeholder:'Source, e.g. Interview 12'}),period=el('input',{placeholder:'Period, e.g. 2026-Q4'});
-  const consent=el('select',{},el('option',{value:'synthetic',text:'Synthetic teaching example'}),el('option',{value:'research_use',text:'Research use confirmed'}),el('option',{value:'unconfirmed',text:'Permission not yet confirmed'}));
-  return el('details',{class:'wf-adder',open:''},el('summary',{},icon('paste'),'Paste a note'),text,el('div',{class:'wf-row'},place,src,period,consent),
-    el('div',{class:'wf-actions'},runBtn('Add this note',()=>act(async()=>{
-      if(!text.value.trim()||!place.value.trim()||!src.value.trim()||!period.value.trim())throw Error('Fill in the note, place, source and period.');
-      await post(J(W.journey.journey_id)+'/evidence',{records:[{text:text.value.trim(),admin_unit:place.value.trim(),source_name:src.value.trim(),period:period.value.trim(),consent:consent.value}]});await refresh();},'Note added and checked.'),false)));
+function noteRow(r,editable){
+  const lang={en:'English',rw:'Kinyarwanda',fr:'French',other:'Other'}[r.language]||r.language;
+  return el('div',{class:'wf-note'},el('div',{class:'wf-note-head'},el('b',{text:`${r.admin_unit} · ${r.source_name} · ${r.period} · ${lang} · ${r.consent.replace('_',' ')}`}),
+      editable?el('span',{class:'wf-note-btns'},el('button',{type:'button',class:'btn ghost',onclick:()=>{W.editing=r.record_id;render();}},icon('pencil'),'Edit'),
+        el('button',{type:'button',class:'btn ghost',onclick:()=>{if(confirm('Remove this note from the analysis? Its text is deleted; only its fingerprint stays in the log.'))act(async()=>{await api(J(W.journey.journey_id)+'/records/'+r.record_id,{method:'DELETE'});await refresh();},'Note removed.');}},icon('trash'),'Remove')):null),
+    el('p',{text:r.excerpt+(r.excerpt.length>=160?'…':'')}),r.translation_excerpt?el('p',{class:'wf-trans',text:'EN: '+r.translation_excerpt+(r.translation_excerpt.length>=160?'…':'')}):null);
+}
+// One editor for a note or transcript: text, language, English translation (drafted by Claude or offline NLLB), details.
+function noteForm(init={},submit,cancel,submitLabel){
+  const text=el('textarea',{rows:6,placeholder:'The note or transcript, in its original language'});text.value=init.text||'';
+  const lang=el('select',{},el('option',{value:'en',text:'English'}),el('option',{value:'rw',text:'Kinyarwanda'}),el('option',{value:'fr',text:'French'}),el('option',{value:'other',text:'Other language'}));lang.value=init.language||'en';
+  const tr=el('textarea',{rows:5,placeholder:'English translation (needed when the note is not in English)'});tr.value=init.translation_en||'';
+  const checker=el('input',{placeholder:'Who checked the translation (required)',value:init.translation_checked_by||''});
+  const place=el('input',{placeholder:'Place, e.g. Kicukiro / Niboye',value:init.admin_unit||''}),src=el('input',{placeholder:'Source, e.g. Interview 12',value:init.source_name||''}),period=el('input',{placeholder:'Period, e.g. 2026-Q4',value:init.period||''});
+  const type=el('select',{},...[['interview','Interview'],['field_note','Field note'],['focus_group','Focus group'],['survey_open_text','Survey answer'],['citizen_report','Citizen report'],['document','Document']].map(([v,t])=>el('option',{value:v,text:t})));type.value=init.source_type||'field_note';
+  const consent=el('select',{},el('option',{value:'synthetic',text:'Synthetic teaching example'}),el('option',{value:'research_use',text:'Research use confirmed'}),el('option',{value:'unconfirmed',text:'Permission not yet confirmed'}));consent.value=init.consent||'synthetic';
+  const trBox=el('div',{class:'wf-trans-box'},el('div',{class:'wf-row'},el('span',{class:'wf-sub',text:'English translation'}),
+      el('button',{type:'button',class:'btn ghost',onclick:()=>act(async()=>{if(!text.value.trim())throw Error('Write or paste the transcript first.');
+        const d=await post('/engine/transcribe/translate',{text:text.value.trim(),source_language:lang.value,consent:consent.value,topic:W.journey.topic});tr.value=d.translation||'';},'Draft translation ready. Read it against the original and correct it.')},icon('spark'),'Draft a translation')),tr,checker);
+  const sync=()=>{trBox.hidden=lang.value==='en';};lang.onchange=sync;sync();
+  return el('div',{class:'wf-noteform'},el('div',{class:'wf-row'},field('Language of the note',lang),field('Kind',type),field('Permission',consent)),field('Note / transcript (edit freely)',text),trBox,
+    el('div',{class:'wf-row'},place,src,period),
+    el('div',{class:'wf-actions'},runBtn(submitLabel,()=>act(async()=>{
+      const rec={text:text.value.trim(),admin_unit:place.value.trim(),source_name:src.value.trim(),period:period.value.trim(),language:lang.value,source_type:type.value,consent:consent.value};
+      if(!rec.text||!rec.admin_unit||!rec.source_name||!rec.period)throw Error('Fill in the note, place, source and period.');
+      if(rec.language!=='en'){if(!tr.value.trim()||!checker.value.trim())throw Error('A note that is not in English needs its English translation and the name of the person who checked it.');rec.translation_en=tr.value.trim();rec.translation_checked_by=checker.value.trim();}
+      await submit(rec);await refresh();},submitLabel==='Save changes'?'Note saved and checked again. Decide on it again in the next step.':'Note added and checked.')),
+      cancel?el('button',{type:'button',class:'btn ghost',onclick:cancel},'Cancel'):null));
+}
+function noteEditor(r){
+  const box=el('div',{class:'wf-note editing'},el('p',{class:'muted',text:'Loading the full note…'}));
+  api(J(W.journey.journey_id)+'/records/'+r.record_id).then(full=>box.replaceChildren(el('b',{text:'Editing: '+r.source_name}),
+    noteForm(full,rec=>api(J(W.journey.journey_id)+'/records/'+r.record_id,{method:'PUT',body:JSON.stringify(rec)}).then(()=>{W.editing=null;}),()=>{W.editing=null;render();},'Save changes'))).catch(err=>{box.replaceChildren(el('p',{class:'bad',text:err.message}));});
+  return box;
+}
+function addTranscript(){
+  return el('details',{class:'wf-adder'},el('summary',{},icon('paste'),'Paste a note or transcript (English, Kinyarwanda or French)'),
+    noteForm({source_type:'interview'},rec=>post(J(W.journey.journey_id)+'/evidence',{records:[rec]}),null,'Add this note'));
+}
+function frozenNote(){
+  if(!done('encoding'))return null;
+  return el('div',{class:'callout warn wf-frozen'},icon('lock'),el('span',{text:'This analysis has been encoded, so its notes, decisions and reader are frozen and the results stay true to them. To change anything, make an editable copy: same notes, decisions and scores, ready to edit and run again.'}),
+    el('button',{type:'button',class:'btn',onclick:()=>act(async()=>{const c=await post(J(W.journey.journey_id)+'/copy',{});W.list=(await api(J())).journeys||[];await load(c.journey_id);W.step='evidence';render();},'Editable copy made. You are now working on the copy.')},icon('pencil'),'Make an editable copy'));
+}
+function setupEditor(){
+  const j=W.journey,frozen=done('encoding');
+  const title=el('input',{value:j.title||'',maxlength:120}),q=el('textarea',{rows:2,maxlength:1000});q.value=j.question;
+  const topic=el('select',{disabled:frozen?'':undefined},...[['clean_cooking','Clean cooking'],['vaccines','Vaccines'],['ai_education','AI in the classroom'],['just_transition','Just transition']].map(([v,t])=>el('option',{value:v,text:t})));topic.value=j.topic;
+  const enc=el('select',{disabled:frozen?'':undefined},...ENCODERS.map(e=>el('option',{value:e.id,text:e.name})));enc.value=j.encoder;
+  if(frozen)q.disabled=true;
+  return [field('Project title',title),field('Research question',q),el('div',{class:'wf-row'},field('Topic',topic),field('Who reads the notes',enc)),
+    frozen?el('p',{class:'muted',text:'After encoding only the title can change. Make an editable copy to change the rest.'}):el('p',{class:'muted',text:'Changing the reader to Automatic or AI clears any human scores.'}),
+    el('div',{class:'wf-actions'},runBtn('Save the setup',()=>act(async()=>{
+      const body={title:title.value.trim()||undefined};if(!frozen)Object.assign(body,{question:q.value.trim(),topic:topic.value,encoder:enc.value});
+      await api(J(j.journey_id),{method:'PATCH',body:JSON.stringify(body)});W.editSetup=false;W.list=(await api(J())).journeys||[];await refresh();},'Setup saved.')),
+      el('button',{type:'button',class:'btn ghost',onclick:()=>{W.editSetup=false;render();}},'Cancel'))];
 }
 // CSV: one note per row; imported in batches of 10 with a preview first.
 const CSV_COLS={text:['text','note','narrative','transcript'],admin_unit:['admin_unit','place','location','district','sector'],source_name:['source_name','source','interview','id'],
